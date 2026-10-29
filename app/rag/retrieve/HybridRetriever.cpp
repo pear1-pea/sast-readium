@@ -67,20 +67,37 @@ QVector<RagEvidence> HybridRetriever::retrieve(
     if (cancel.isCancelled())
         return {};
     QVector<RagIndexStore::VectorChunk> vectors;
-    if (provider) {
+    if (provider && provider->identity().isResolved()) {
         QString vectorError;
-        vectors = store.loadVectors(document, provider->modelId(),
-                                    provider->modelVersion(), &vectorError);
+        vectors =
+            store.loadVectors(document, provider->identity(), &vectorError);
     }
     QVector<QPair<QString, double>> ranked;
     if (!vectors.isEmpty() && provider) {
         QString embedError;
         const auto queryVectors = provider->embed({query}, cancel, &embedError);
         if (!queryVectors.isEmpty() && !cancel.isCancelled()) {
-            for (const auto& chunk : vectors) {
-                const double score = cosine(queryVectors.first(), chunk.vector);
-                if (std::isfinite(score) && score > -1.0)
-                    ranked.append({chunk.chunkId, score});
+            const QVector<float>& queryVector = queryVectors.first();
+            bool queryUsable = !queryVector.isEmpty();
+            double queryNorm = 0.0;
+            for (float value : queryVector) {
+                if (!std::isfinite(value)) {
+                    queryUsable = false;
+                    break;
+                }
+                queryNorm += double(value) * double(value);
+            }
+            queryUsable =
+                queryUsable && std::isfinite(queryNorm) && queryNorm > 0.0;
+            if (queryUsable) {
+                for (const auto& chunk : vectors) {
+                    if (chunk.vector.size() != queryVector.size()) {
+                        continue;
+                    }
+                    const double score = cosine(queryVector, chunk.vector);
+                    if (std::isfinite(score) && score > -1.0)
+                        ranked.append({chunk.chunkId, score});
+                }
             }
             std::sort(ranked.begin(), ranked.end(),
                       [](const auto& a, const auto& b) {

@@ -16,17 +16,15 @@
 
 namespace Rag {
 
-OllamaEmbeddingProvider::OllamaEmbeddingProvider(QString model, QString version,
+OllamaEmbeddingProvider::OllamaEmbeddingProvider(RagEmbeddingIdentity identity,
                                                  int timeoutMs)
     : OllamaEmbeddingProvider(
-          std::move(model), std::move(version),
-          QUrl(QStringLiteral("http://127.0.0.1:11434/api/embed")), timeoutMs) {
-}
+          identity, QUrl(identity.endpoint + QStringLiteral("/api/embed")),
+          timeoutMs) {}
 
-OllamaEmbeddingProvider::OllamaEmbeddingProvider(QString model, QString version,
+OllamaEmbeddingProvider::OllamaEmbeddingProvider(RagEmbeddingIdentity identity,
                                                  QUrl endpoint, int timeoutMs)
-    : m_model(std::move(model)),
-      m_version(std::move(version)),
+    : m_identity(std::move(identity)),
       m_endpoint(std::move(endpoint)),
       m_timeoutMs(qMax(1, timeoutMs)) {}
 
@@ -48,7 +46,12 @@ QVector<QVector<float>> OllamaEmbeddingProvider::embed(
     request.setHeader(QNetworkRequest::ContentTypeHeader,
                       QStringLiteral("application/json"));
     QJsonObject payload;
-    payload.insert(QStringLiteral("model"), m_model);
+    // A tag can be retagged while a build runs. Ollama accepts the full
+    // content digest as a model reference, which pins this request to exactly
+    // the manifest that was resolved.
+    const QString modelReference =
+        m_identity.revision.isEmpty() ? m_identity.model : m_identity.revision;
+    payload.insert(QStringLiteral("model"), modelReference);
     payload.insert(QStringLiteral("input"), QJsonArray::fromStringList(texts));
     payload.insert(QStringLiteral("truncate"), false);
     QNetworkReply* reply =

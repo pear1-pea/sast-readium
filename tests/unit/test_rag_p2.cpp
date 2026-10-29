@@ -6,6 +6,7 @@
 
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -13,8 +14,10 @@ namespace {
 
 class FixedEmbedding : public EmbeddingProvider {
 public:
-    QString modelId() const override { return QStringLiteral("fixture-model"); }
-    QString modelVersion() const override { return QStringLiteral("v1"); }
+    RagEmbeddingIdentity identity() const override {
+        return testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                     QStringLiteral("v1"), 2);
+    }
     QVector<QVector<float>> embed(const QStringList& texts,
                                   const RagCancellationToken&,
                                   QString* error) override {
@@ -32,8 +35,10 @@ public:
 
 class FailingEmbedding : public EmbeddingProvider {
 public:
-    QString modelId() const override { return QStringLiteral("fixture-model"); }
-    QString modelVersion() const override { return QStringLiteral("v1"); }
+    RagEmbeddingIdentity identity() const override {
+        return testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                     QStringLiteral("v1"), 2);
+    }
     QVector<QVector<float>> embed(const QStringList&,
                                   const RagCancellationToken&,
                                   QString* error) override {
@@ -94,37 +99,29 @@ void TestRagP2::testVectorCacheAndHybridRetrieval() {
     QVERIFY2(store.replaceDocument(doc, {lexical, semantic}, &error),
              qPrintable(error));
     FixedEmbedding provider;
-    QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       provider.modelVersion(), 0, &error)
-                 .size(),
-             2);
+    const RagEmbeddingIdentity identity = provider.identity();
+    QCOMPARE(store.chunksMissingVectors(doc, identity, 0, &error).size(), 2);
     RagCancellationToken cancel;
-    QVERIFY2(
-        store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
-                           {{lexical.id, lexical.chunkHash, {}, {0, 1}},
-                            {semantic.id, semantic.chunkHash, {}, {1, 0}}},
-                           cancel, &error),
-        qPrintable(error));
+    QVERIFY2(store.storeVectors(doc, identity,
+                                {{lexical.id, lexical.chunkHash, {}, {0, 1}},
+                                 {semantic.id, semantic.chunkHash, {}, {1, 0}}},
+                                cancel, &error),
+             qPrintable(error));
+    QCOMPARE(store.chunksMissingVectors(doc, identity, 0, &error).size(), 0);
     QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       provider.modelVersion(), 0, &error)
-                 .size(),
-             0);
-    QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       QStringLiteral("v2"), 0, &error)
+                 .chunksMissingVectors(
+                     doc,
+                     testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                           QStringLiteral("v2"), 2),
+                     0, &error)
                  .size(),
              2);
-    QVERIFY(store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
-                               {{lexical.id, lexical.chunkHash, {}, {0, 1, 0}}},
-                               cancel, &error));
-    QCOMPARE(store
-                 .loadVectors(doc, provider.modelId(), provider.modelVersion(),
-                              &error)
-                 .size(),
-             1);
-    QVERIFY(store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
+    // A vector whose dimension differs from the resolved identity is refused.
+    QVERIFY(!store.storeVectors(
+        doc, identity, {{lexical.id, lexical.chunkHash, {}, {0, 1, 0}}}, cancel,
+        &error));
+    QCOMPARE(store.loadVectors(doc, identity, &error).size(), 2);
+    QVERIFY(store.storeVectors(doc, identity,
                                {{lexical.id, lexical.chunkHash, {}, {0, 1}},
                                 {semantic.id, semantic.chunkHash, {}, {1, 0}}},
                                cancel, &error));
@@ -177,11 +174,7 @@ void TestRagP2::testVectorCacheAndHybridRetrieval() {
     QVERIFY(store.replaceDocument(
         next, {chunk(next, QStringLiteral("new"), QStringLiteral("fresh"), 0)},
         &error));
-    QCOMPARE(store
-                 .loadVectors(doc, provider.modelId(), provider.modelVersion(),
-                              &error)
-                 .size(),
-             0);
+    QCOMPARE(store.loadVectors(doc, identity, &error).size(), 0);
 }
 
 void TestRagP2::testExpansionJoinsCrossPagePremise() {

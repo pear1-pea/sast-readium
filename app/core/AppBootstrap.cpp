@@ -28,6 +28,7 @@ AppComponents AppBootstrap::assemble(double dpiX, double dpiY) {
         Rag::RagSettings::load(),
         std::make_shared<Rag::JsonConversationStore>(
             Rag::JsonConversationStore::defaultPath()));
+    deps.ragDocumentCoordinator->cleanupVectorStorage();
 
     return deps;
 }

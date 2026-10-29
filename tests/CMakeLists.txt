@@ -265,6 +265,21 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p0.cpp)
     target_link_libraries(test_rag_p0 PRIVATE Qt6::Sql)
 endif()
 
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/rag_build_crash_helper.cpp)
+    add_executable(rag_build_crash_helper
+        unit/rag_build_crash_helper.cpp)
+    target_include_directories(rag_build_crash_helper PRIVATE
+        ${COMMON_INCLUDE_DIRS})
+    target_link_libraries(rag_build_crash_helper PRIVATE
+        Qt6::Core Qt6::Sql)
+    target_compile_definitions(rag_build_crash_helper PRIVATE
+        ${COMMON_DEFINITIONS})
+    target_sources(rag_build_crash_helper PRIVATE
+        ../app/rag/index/RagIndexStore.cpp)
+    set_target_properties(rag_build_crash_helper PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests/unit)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p1.cpp)
     create_unit_test(test_rag_p1
         unit/test_rag_p1.cpp)
@@ -331,6 +346,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_settings.cpp)
     target_link_libraries(test_rag_settings PRIVATE Qt6::Network)
 endif()
 
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_embedding_identity.cpp)
+    create_unit_test(test_embedding_identity
+        unit/test_embedding_identity.cpp)
+    target_sources(test_embedding_identity PRIVATE
+        ../app/rag/config/RagSettings.cpp
+        ../app/rag/embedding/EmbeddingIdentityResolver.cpp)
+    target_link_libraries(test_embedding_identity PRIVATE Qt6::Network)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_ollama_probe.cpp)
     create_unit_test(test_ollama_probe
         unit/test_ollama_probe.cpp)
@@ -357,6 +381,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_coordinator.cpp)
         ../app/rag/retrieve/EvidenceExpander.cpp
         ../app/rag/retrieve/LexicalRetriever.cpp
         ../app/rag/retrieve/HybridRetriever.cpp
+        ../app/rag/embedding/EmbeddingIdentityResolver.cpp
         ../app/rag/embedding/OllamaEmbeddingProvider.cpp
         ../app/rag/chat/ChatProvider.h
         ../app/rag/chat/ContextAssembler.cpp

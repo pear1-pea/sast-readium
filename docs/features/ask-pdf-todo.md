@@ -107,3 +107,11 @@ Ollama 的行为仍需手工验收。
 第五批（缓存检查前置）：身份检查与提取分离，缓存命中不再加载 Poppler；新增
 extractor policy、文件快照检查与旧任务写回保护。构建通过、`ctest` 28/28 通过、
 `pre-commit` 通过；性能与验收细节见[第五批记录](ask-pdf-evaluation.md)。
+
+第六批（embedding 身份）：配置与解析身份分离，向量按 digest/endpoint/策略
+隔离；构建先写入 build_id 隔离的 staged 集合，最终确认后原子发布；失败/崩溃
+不可读，旧 published 保留；schema v6 迁移丢弃旧向量并保留文本；查询只读
+published 集合并复核身份；解析 in-flight 合并、启动清理 Aborted/过期 Building、
+当前身份与全库 published 统计。构建通过、`ctest` 29/29 通过、`pre-commit`
+通过；独立 Ollama 的 digest 更新、endpoint 切换、停服恢复和构建中改配置实验
+通过；详见[第六批记录](ask-pdf-evaluation.md)。

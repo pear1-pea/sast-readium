@@ -24,6 +24,7 @@
 #include "rag/ui/AskPdfState.h"
 #include "rag/ui/AskPdfTurnCard.h"
 #include "rag/ui/AskPdfWidget.h"
+#include "rag_test_identity.h"
 using namespace Rag;
 class TestRagP3 : public QObject {
     Q_OBJECT
@@ -357,7 +358,12 @@ private slots:
                     [socket]() { socket->readAll(); });
         });
 
-        OllamaEmbeddingProvider provider("fixture", "v1", 100);
+        OllamaEmbeddingProvider provider(
+            testEmbeddingIdentity(QStringLiteral("fixture"),
+                                  QStringLiteral("v1"), 2),
+            QUrl(QStringLiteral("http://127.0.0.1:%1/api/embed")
+                     .arg(server.serverPort())),
+            100);
         RagCancellationToken cancel;
         QString error;
         QElapsedTimer timer;

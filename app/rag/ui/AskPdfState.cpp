@@ -111,6 +111,8 @@ QString askPdfStatusText(const AskPdfViewInput& input) {
             QString semantic;
             switch (input.embeddingState) {
                 case RagEmbeddingState::Pending:
+                    semantic = QStringLiteral("正在确认 embedding 模型");
+                    break;
                 case RagEmbeddingState::Running:
                     semantic = QStringLiteral("语义检索准备中 %1/%2")
                                    .arg(input.embeddedChunkCount)

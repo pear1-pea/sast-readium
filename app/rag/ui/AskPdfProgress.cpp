@@ -72,8 +72,8 @@ AskPdfProgressView askPdfProgressView(const AskPdfProgressInput& input) {
             view.visible = true;
             if (input.embeddingState == RagEmbeddingState::Pending) {
                 view.indeterminate = true;
-                view.text =
-                    stagePrefix(4, stages) + QStringLiteral("正在准备向量...");
+                view.text = stagePrefix(4, stages) +
+                            QStringLiteral("正在确认 embedding 模型...");
                 return view;
             }
             if (input.chunkCount > 0) {

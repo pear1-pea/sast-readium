@@ -24,7 +24,7 @@ the gear button in the Ask PDF sidebar:
 
 | Service | Endpoint | Configuration |
 | --- | --- | --- |
-| Embeddings | `<endpoint>/api/embed` | Embedding model (hidden version) |
+| Embeddings | `<endpoint>/api/embed` | Embedding model (resolved digest identity) |
 | Chat | `<endpoint>/api/chat` | Chat model + "AI 回答" toggle |
 
 The endpoint defaults to `http://127.0.0.1:11434` and must point at the loopback
@@ -214,20 +214,67 @@ evidence without running a new search; use "换个问法" to search again.
 
 ## Vector identity and model changes
 
-Vectors are keyed by `(document_hash, chunk_id, chunk_hash, model_id,
-model_version)`. Changing the embedding model therefore starts from the target
-model's namespace: only its missing vectors are generated, and switching back to
-a model with complete vectors reuses them without recomputing. Text is not
-re-extracted.
+User configuration only stores the endpoint and the model tag. Before vectors
+are built or queried, the app resolves the tag through `/api/tags` and
+`/api/show` into a full identity:
 
-- A model chosen in the UI stores the hidden version `1`. A version migrated
-  from `READIUM_OLLAMA_EMBED_VERSION` is preserved, and a migration without a
-  version keeps embedding disabled (the old behaviour).
-- The endpoint is intentionally not part of the vector identity. The same model
-  name and version served from another endpoint reuses existing vectors.
-- Changing the weight behind an unchanged Ollama tag (`latest` re-pulled) is not
-  detected. Retrieval quality may drift until the tag or endpoint changes; this
-  is a known limitation, not a bug.
+```text
+provider · normalized endpoint · model tag · digest/revision · encoding policy
+```
+
+The stable `identityKey` is derived from those fields with an explicit versioned
+serialization; dimension is stored for validation, not treated as proof of
+compatibility. A tag that omits an explicit suffix resolves only through the
+exact `model:latest` entry; other variants are never selected automatically.
+`/api/show` and `/api/embed` are pinned to the resolved **digest**, not the
+mutable tag, so retagging a model during a build cannot mix vectors from two
+manifests. Vector sets are keyed by this identity, so the same tag served with a
+new digest, from another endpoint, or under another encoding policy is a
+different set. Switching back to an identity with a complete published build
+reuses it without recomputing; text is never re-extracted.
+
+Resolution runs inside the embedding and query workflows, not only when the
+settings dialog is open. Positive results are cached for 60 seconds; failures are
+negatively cached for one second (cancellation is not cached). A forced refresh
+bypasses both caches, and cache epoch/generation checks prevent an older response
+from overwriting a newer one or filling the cache after `clearCache()`. Concurrent
+normal resolutions for the same endpoint/tag share one in-flight request; each
+waiter has its own cancellation/timeout and never cancels the shared request, and
+a forced refresh starts a new request instead of joining the old one. A missing
+digest, missing capabilities, a non-embedding model or an unreachable service
+leaves lexical search available and marks the vector layer unavailable instead of
+trusting an old cache. A service that does not accept digest references fails
+closed (lexical fallback) rather than silently reverting to the tag.
+
+Each embedding job freezes its resolved identity and writes into a **staged
+build** (`vector_builds` + `chunk_vectors.build_id`). Staged rows are never
+readable and never count as available. Only after the final digest check and an
+atomic publish transaction (identity, format, dimension, current chunk/hash
+coverage) does the build become query-readable through
+`document_vector_state.published_build_id`. A digest change, unconfirmable
+identity, cancellation or write failure aborts the build; the previous published
+build is untouched. A crash leaves `Building` rows that stay unreadable and are
+retired after a 24-hour lease; aborted builds are removed at startup. Published
+`Complete` builds are never deleted by cleanup.
+
+Query embedding first checks that a complete published build exists for the
+expected identity, then resolves the model, generates the query vector, confirms
+the identity again and loads only published vectors. A change or failure during
+the query discards the vector contribution and keeps lexical evidence. A
+dimension conflict is rejected instead of deleting existing vectors.
+
+The database schema is v6. Builds are isolated by
+`(document_hash, identity_key, build_id)` and the published pointer is
+`(document_hash, identity_key)`. Migrating from v5 drops all old vectors because
+they cannot be distinguished from an interrupted, unconfirmed build; documents,
+chunks, FTS, paths and conversations are preserved. Re-embedding is required
+once, but PDFs are not re-extracted. The legacy hidden version (`1` or a
+migrated `READIUM_OLLAMA_EMBED_VERSION`) is ignored and never re-enables a
+trusted cache.
+
+The index manager shows two vector counts: the current identity's available
+vectors and the sum of all currently published identities across the database
+(staged, aborted and superseded rows are excluded).
 
 ## Persistence and privacy
 
@@ -294,8 +341,9 @@ reranking only, never sent as evidence.
 
 New embedding requests set `truncate: false`. Service errors retain the HTTP
 status and Ollama diagnostic; failed embedding jobs leave lexical search usable.
-Previously cached vectors are unchanged. Rebuild the document index to regenerate
-them with truncation disabled.
+The encoding policy (`ollama-embed-v1`) covers this request shape; changing
+normalisation, prefixes, truncation or output-dimension parameters must bump the
+policy so old vectors are not reused.
 
 See the [initial evaluation record](ask-pdf-evaluation.md) for the synthetic
 evidence benchmark, its reproduction command, and remaining limitations.

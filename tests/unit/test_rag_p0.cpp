@@ -7,6 +7,7 @@
 #include "rag/extract/PdfChunker.h"
 #include "rag/extract/PdfTextExtractor.h"
 #include "rag/index/RagIndexStore.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -631,23 +632,20 @@ void TestRagP0::documentStatsAndPathRemoval() {
     QVERIFY(stats.present);
     QVERIFY(stats.textBytes > 0);
     QCOMPARE(store.documentCount(&error), 1);
-    QCOMPARE(store.vectorCount(document, QStringLiteral("m"),
-                               QStringLiteral("1"), &error),
-             0);
+    const RagEmbeddingIdentity identity =
+        testEmbeddingIdentity(QStringLiteral("m"), QStringLiteral("1"), 2);
+    QCOMPARE(store.vectorCount(document, identity, &error), 0);
 
-    RagIndexStore::VectorChunk vector;
-    vector.chunkId = chunks.first().id;
-    vector.chunkHash = chunks.first().chunkHash;
-    vector.text = chunks.first().text;
-    vector.vector = {1.0f, 0.0f};
-    QVERIFY2(store.storeVectors(document, QStringLiteral("m"),
-                                QStringLiteral("1"), {vector}, {}, &error),
+    QVector<RagIndexStore::VectorChunk> vectors;
+    for (const PdfChunk& chunk : chunks) {
+        vectors.append({chunk.id, chunk.chunkHash, chunk.text, {1.0f, 0.0f}});
+    }
+    QVERIFY2(store.storeVectors(document, identity, vectors, {}, &error),
              qPrintable(error));
-    QCOMPARE(store.vectorCount(document, QStringLiteral("m"),
-                               QStringLiteral("1"), &error),
-             1);
+    QCOMPARE(store.vectorCount(document, identity, &error), 2);
     QVERIFY2(store.documentStats(document, &stats, &error), qPrintable(error));
-    QCOMPARE(stats.vectorCount, 1);
+    QCOMPARE(stats.vectorCount, 2);
+    QCOMPARE(store.publishedVectorCount(&error), 2);
     QVERIFY(stats.vectorBytes > 0);
 
     DocumentKey second = document;

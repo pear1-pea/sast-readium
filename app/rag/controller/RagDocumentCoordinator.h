@@ -14,6 +14,7 @@
 #include "rag/conversation/RagConversationStore.h"
 #include "rag/domain/RagConversation.h"
 #include "rag/domain/RagTypes.h"
+#include "rag/embedding/EmbeddingIdentityResolver.h"
 #include "rag/embedding/EmbeddingProvider.h"
 #include "rag/extract/PdfTextExtractor.h"
 
@@ -32,6 +33,9 @@ struct RagIndexJobHooks {
     std::function<PdfTextExtractionResult(const QString&, const RagJobContext&,
                                           const PdfIdentityCheckResult&)>
         extract;
+    std::function<EmbeddingResolution(const QString&, const QString&, int,
+                                      const RagCancellationToken&, bool)>
+        resolveEmbedding;
 };
 
 class RagDocumentCoordinator : public QObject {
@@ -41,8 +45,7 @@ public:
     using ChatProviderFactory = std::function<std::unique_ptr<ChatProvider>()>;
     using EmbeddingProviderFactory =
         std::function<std::unique_ptr<EmbeddingProvider>(
-            const QString& model, const QString& version,
-            const QString& endpoint, int timeoutMs)>;
+            const RagEmbeddingIdentity& identity, int timeoutMs)>;
 
     explicit RagDocumentCoordinator(
         DocumentModel* documentModel, QString databasePath = {},
@@ -74,6 +77,8 @@ public slots:
     RagConversationModel* currentConversationModel() const;
     void deleteCurrentDocumentIndex();
     void requestIndexStats();
+    /** Startup maintenance: remove aborted/stale vector builds only. */
+    void cleanupVectorStorage();
 
 signals:
     void currentDocumentStateChanged(const Rag::RagDocumentSnapshot& snapshot);
@@ -123,6 +128,8 @@ private:
     void updateEmbeddingState(const QString& path, quint64 generation,
                               RagEmbeddingState state, int embeddedCount,
                               const QString& error);
+    void updateEmbeddingIdentity(const QString& path, quint64 generation,
+                                 const RagEmbeddingIdentity& identity);
     void abortInFlight();
     void cancelActiveChat();
     void invalidateQueries();

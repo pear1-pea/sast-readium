@@ -20,7 +20,7 @@
 namespace Rag {
 namespace {
 
-constexpr int kSchemaVersion = 4;
+constexpr int kSchemaVersion = 6;
 
 QString databaseError(const QSqlQuery& query) {
     return query.lastError().text();
@@ -33,6 +33,51 @@ QString databaseError(const QSqlDatabase& database) {
 QMutex& writeMutex() {
     static QMutex mutex;
     return mutex;
+}
+
+constexpr int kBuildBuilding = 0;
+constexpr int kBuildComplete = 1;
+constexpr int kBuildAborted = 2;
+
+bool vectorIsUsable(const QVector<float>& vector) {
+    if (vector.isEmpty()) {
+        return false;
+    }
+    double norm = 0.0;
+    for (float value : vector) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+        norm += double(value) * double(value);
+    }
+    return std::isfinite(norm) && norm > 0.0;
+}
+
+QByteArray encodeVector(const QVector<float>& vector) {
+    QByteArray bytes;
+    QDataStream stream(&bytes, QIODevice::WriteOnly);
+    stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+    for (float value : vector) {
+        stream << value;
+    }
+    return bytes;
+}
+
+bool decodeVector(const QByteArray& bytes, int dimension,
+                  QVector<float>* vector) {
+    if (!vector || dimension <= 0 || qint64(dimension) * 4 != bytes.size()) {
+        return false;
+    }
+    QDataStream stream(bytes);
+    stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
+    vector->clear();
+    vector->reserve(dimension);
+    for (int i = 0; i < dimension; ++i) {
+        float value = 0.0f;
+        stream >> value;
+        vector->append(value);
+    }
+    return vector->size() == dimension && vectorIsUsable(*vector);
 }
 
 bool isCjkCharacter(const QChar character) {
@@ -346,18 +391,7 @@ bool RagIndexStore::createSchema(QString* error) {
             "text,"
             "tokenize='unicode61'"
             ")"),
-        QStringLiteral(
-            "CREATE TABLE IF NOT EXISTS chunk_vectors ("
-            "document_hash TEXT NOT NULL, chunk_id TEXT NOT NULL, "
-            "chunk_hash TEXT NOT NULL, model_id TEXT NOT NULL, "
-            "model_version TEXT NOT NULL, dimension INTEGER NOT NULL, "
-            "vector BLOB NOT NULL, "
-            "PRIMARY KEY(chunk_id, model_id, model_version), "
-            "FOREIGN KEY(chunk_id) REFERENCES chunks(chunk_id) ON DELETE "
-            "CASCADE)"),
-        QStringLiteral(
-            "CREATE INDEX IF NOT EXISTS idx_vectors_doc_model "
-            "ON chunk_vectors(document_hash, model_id, model_version)")};
+        QStringLiteral("SELECT 1")};
 
     for (const QString& statement : statements) {
         QSqlQuery query(m_database);
@@ -520,6 +554,9 @@ bool RagIndexStore::initializeSchema(QString* error) {
     if (!ensureExtractorPolicyColumn(error)) {
         return false;
     }
+    if (!migrateVectorIdentitySchema(error)) {
+        return false;
+    }
 
     QSqlQuery setVersion(m_database);
     if (!setVersion.exec(
@@ -530,10 +567,31 @@ bool RagIndexStore::initializeSchema(QString* error) {
     return true;
 }
 
+bool RagIndexStore::deleteVectorStateForHash(const QString& documentHash,
+                                             QString* error) {
+    const QStringList statements = {
+        QStringLiteral("DELETE FROM document_vector_state WHERE document_hash "
+                       "= ?"),
+        QStringLiteral("DELETE FROM vector_builds WHERE document_hash = ?"),
+        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ?")};
+    for (const QString& sql : statements) {
+        QSqlQuery query(m_database);
+        query.prepare(sql);
+        query.addBindValue(documentHash);
+        if (!query.exec()) {
+            setError(error, databaseError(query));
+            return false;
+        }
+    }
+    return true;
+}
+
 bool RagIndexStore::deleteContentForHash(const QString& documentHash,
                                          QString* error) {
+    if (!deleteVectorStateForHash(documentHash, error)) {
+        return false;
+    }
     const QStringList statements = {
-        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks_fts WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM document_paths WHERE document_hash = ?"),
@@ -604,6 +662,92 @@ bool RagIndexStore::ensureExtractorPolicyColumn(QString* error) {
             "ALTER TABLE documents ADD COLUMN extractor_policy TEXT NOT NULL "
             "DEFAULT ''"))) {
         setError(error, databaseError(alter));
+        return false;
+    }
+    return true;
+}
+
+int RagIndexStore::vectorFormatVersion() { return 1; }
+
+bool RagIndexStore::migrateVectorIdentitySchema(QString* error) {
+    // Schema v5 stored vectors without a build/publish boundary. Those rows
+    // cannot be distinguished from an interrupted build, so they are dropped.
+    // Text, chunks, FTS, paths and conversations are untouched.
+    // Called from initializeSchema() while it holds the write mutex and has
+    // foreign keys disabled.
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    const QStringList statements = {
+        QStringLiteral("DROP TABLE IF EXISTS chunk_vectors"),
+        QStringLiteral("DROP TABLE IF EXISTS document_vector_state"),
+        QStringLiteral("DROP TABLE IF EXISTS vector_builds"),
+        QStringLiteral("DROP TABLE IF EXISTS vector_sets"),
+        QStringLiteral("DROP INDEX IF EXISTS idx_vectors_doc_model"),
+        QStringLiteral("DROP INDEX IF EXISTS idx_vectors_doc_identity"),
+        QStringLiteral("CREATE TABLE vector_sets ("
+                       "identity_key TEXT PRIMARY KEY,"
+                       "format_version INTEGER NOT NULL,"
+                       "provider TEXT NOT NULL,"
+                       "endpoint TEXT NOT NULL,"
+                       "model TEXT NOT NULL,"
+                       "revision TEXT NOT NULL,"
+                       "policy TEXT NOT NULL,"
+                       "dimension INTEGER NOT NULL DEFAULT 0,"
+                       "updated_at TEXT NOT NULL"
+                       ")"),
+        QStringLiteral("CREATE TABLE vector_builds ("
+                       "build_id TEXT PRIMARY KEY,"
+                       "document_hash TEXT NOT NULL,"
+                       "identity_key TEXT NOT NULL,"
+                       "format_version INTEGER NOT NULL,"
+                       "status INTEGER NOT NULL,"
+                       "expected_chunks INTEGER NOT NULL,"
+                       "dimension INTEGER NOT NULL DEFAULT 0,"
+                       "created_at TEXT NOT NULL,"
+                       "updated_at TEXT NOT NULL"
+                       ")"),
+        QStringLiteral("CREATE INDEX idx_vector_builds_document "
+                       "ON vector_builds(document_hash, identity_key, status)"),
+        QStringLiteral("CREATE TABLE chunk_vectors ("
+                       "build_id TEXT NOT NULL,"
+                       "document_hash TEXT NOT NULL,"
+                       "chunk_id TEXT NOT NULL,"
+                       "chunk_hash TEXT NOT NULL,"
+                       "dimension INTEGER NOT NULL,"
+                       "vector BLOB NOT NULL,"
+                       "PRIMARY KEY(build_id, chunk_id),"
+                       "FOREIGN KEY(build_id) REFERENCES "
+                       "vector_builds(build_id) ON DELETE CASCADE,"
+                       "FOREIGN KEY(chunk_id) REFERENCES chunks(chunk_id) "
+                       "ON DELETE CASCADE"
+                       ")"),
+        QStringLiteral("CREATE INDEX idx_vectors_document "
+                       "ON chunk_vectors(document_hash)"),
+        QStringLiteral("CREATE TABLE document_vector_state ("
+                       "document_hash TEXT NOT NULL,"
+                       "identity_key TEXT NOT NULL,"
+                       "published_build_id TEXT NOT NULL,"
+                       "format_version INTEGER NOT NULL,"
+                       "dimension INTEGER NOT NULL,"
+                       "chunk_count INTEGER NOT NULL,"
+                       "updated_at TEXT NOT NULL,"
+                       "PRIMARY KEY(document_hash, identity_key),"
+                       "FOREIGN KEY(published_build_id) REFERENCES "
+                       "vector_builds(build_id)"
+                       ")")};
+    for (const QString& sql : statements) {
+        QSqlQuery query(m_database);
+        if (!query.exec(sql)) {
+            m_database.rollback();
+            setError(error, databaseError(query));
+            return false;
+        }
+    }
+    if (!m_database.commit()) {
+        setError(error, databaseError(m_database));
+        m_database.rollback();
         return false;
     }
     return true;
@@ -718,8 +862,13 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
 
     // Replace the content for the new hash while preserving mappings for
     // other paths that point at the same content.
+    QString resultError;
+    if (!deleteVectorStateForHash(document.contentHash, &resultError)) {
+        m_database.rollback();
+        setError(error, resultError);
+        return false;
+    }
     const QStringList clearStatements = {
-        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks_fts WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks WHERE document_hash = ?")};
     for (const QString& sql : clearStatements) {
@@ -1082,10 +1231,17 @@ bool RagIndexStore::documentStats(const DocumentKey& document,
     chunks.finish();
 
     QSqlQuery vectors(m_database);
-    vectors.prepare(
-        QStringLiteral("SELECT COUNT(*), COALESCE(SUM(LENGTH(vector)), 0) "
-                       "FROM chunk_vectors WHERE document_hash = ?"));
+    vectors.prepare(QStringLiteral(
+        "SELECT COALESCE(SUM(s.chunk_count), 0), "
+        "COALESCE(SUM((SELECT COALESCE(SUM(LENGTH(v.vector)), 0) "
+        "FROM chunk_vectors v WHERE v.build_id = s.published_build_id)), 0) "
+        "FROM document_vector_state s JOIN vector_builds b "
+        "ON b.build_id = s.published_build_id "
+        "WHERE s.document_hash = ? AND b.status = ? "
+        "AND s.format_version = ?"));
     vectors.addBindValue(document.contentHash);
+    vectors.addBindValue(kBuildComplete);
+    vectors.addBindValue(vectorFormatVersion());
     if (!vectors.exec() || !vectors.next()) {
         setError(error, databaseError(vectors));
         return false;
@@ -1096,31 +1252,6 @@ bool RagIndexStore::documentStats(const DocumentKey& document,
 
     stats->present = stats->chunkCount > 0;
     return true;
-}
-
-int RagIndexStore::vectorCount(const DocumentKey& document,
-                               const QString& model, const QString& version,
-                               QString* error) const {
-    setError(error, QString());
-    if (!isOpen()) {
-        setError(error, QStringLiteral("Index store is not open"));
-        return 0;
-    }
-    if (document.contentHash.isEmpty()) {
-        return 0;
-    }
-    QSqlQuery query(m_database);
-    query.prepare(QStringLiteral(
-        "SELECT COUNT(*) FROM chunk_vectors WHERE document_hash = ? "
-        "AND model_id = ? AND model_version = ?"));
-    query.addBindValue(document.contentHash);
-    query.addBindValue(model);
-    query.addBindValue(version);
-    if (!query.exec() || !query.next()) {
-        setError(error, databaseError(query));
-        return 0;
-    }
-    return query.value(0).toInt();
 }
 
 int RagIndexStore::documentCount(QString* error) const {
@@ -1162,6 +1293,9 @@ bool RagIndexStore::clearAll(QString* error) {
 
     const QStringList statements = {
         QStringLiteral("DELETE FROM chunk_vectors"),
+        QStringLiteral("DELETE FROM document_vector_state"),
+        QStringLiteral("DELETE FROM vector_builds"),
+        QStringLiteral("DELETE FROM vector_sets"),
         QStringLiteral("DELETE FROM chunks_fts"),
         QStringLiteral("DELETE FROM chunks"),
         QStringLiteral("DELETE FROM document_paths"),
@@ -1376,26 +1510,630 @@ QVector<RagEvidence> RagIndexStore::search(const DocumentKey& document,
     return results;
 }
 
-QVector<RagIndexStore::VectorChunk> RagIndexStore::chunksMissingVectors(
-    const DocumentKey& document, const QString& model, const QString& version,
-    int limit, QString* error) const {
+int RagIndexStore::vectorCount(const DocumentKey& document,
+                               const RagEmbeddingIdentity& identity,
+                               QString* error) const {
+    PublishedVectorInfo info;
+    if (!publishedVectorInfo(document, identity, &info, error)) {
+        return 0;
+    }
+    return info.found ? info.chunkCount : 0;
+}
+
+int RagIndexStore::publishedVectorCount(QString* error) const {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return 0;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT COALESCE(SUM(s.chunk_count), 0) FROM document_vector_state s "
+        "JOIN vector_builds b ON b.build_id = s.published_build_id "
+        "WHERE b.status = ? AND s.format_version = ?"));
+    query.addBindValue(kBuildComplete);
+    query.addBindValue(vectorFormatVersion());
+    if (!query.exec() || !query.next()) {
+        setError(error, databaseError(query));
+        return 0;
+    }
+    return query.value(0).toInt();
+}
+
+bool RagIndexStore::publishedVectorInfo(const DocumentKey& document,
+                                        const RagEmbeddingIdentity& identity,
+                                        PublishedVectorInfo* info,
+                                        QString* error) const {
+    setError(error, QString());
+    if (info) {
+        *info = {};
+    }
+    if (!info) {
+        setError(error, QStringLiteral("Published vector info output is null"));
+        return false;
+    }
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    if (document.contentHash.isEmpty() || !identity.isResolved()) {
+        return true;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT s.published_build_id, s.dimension, s.chunk_count, "
+        "s.format_version FROM document_vector_state s "
+        "JOIN vector_builds b ON b.build_id = s.published_build_id "
+        "WHERE s.document_hash = ? AND s.identity_key = ? "
+        "AND b.status = ? AND b.document_hash = s.document_hash "
+        "AND b.identity_key = s.identity_key"));
+    query.addBindValue(document.contentHash);
+    query.addBindValue(identity.key());
+    query.addBindValue(kBuildComplete);
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return false;
+    }
+    if (!query.next()) {
+        return true;
+    }
+    const int formatVersion = query.value(3).toInt();
+    if (formatVersion != vectorFormatVersion()) {
+        // Unknown vector formats are never readable or counted as available.
+        return true;
+    }
+    info->found = true;
+    info->buildId = query.value(0).toString();
+    info->dimension = query.value(1).toInt();
+    info->chunkCount = query.value(2).toInt();
+    info->formatVersion = formatVersion;
+    return true;
+}
+
+int RagIndexStore::vectorSetDimension(const DocumentKey& document,
+                                      const RagEmbeddingIdentity& identity,
+                                      QString* error) const {
+    PublishedVectorInfo info;
+    if (!publishedVectorInfo(document, identity, &info, error) || !info.found) {
+        return 0;
+    }
+    return info.dimension;
+}
+
+int RagIndexStore::pruneAndCountVectors(const DocumentKey& document,
+                                        const RagEmbeddingIdentity& identity,
+                                        QString* error) {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return 0;
+    }
+    PublishedVectorInfo info;
+    if (!publishedVectorInfo(document, identity, &info, error) || !info.found) {
+        return 0;
+    }
+    const QString identityKey = identity.key();
+    QMutexLocker lock(&writeMutex());
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return 0;
+    }
+    auto rollback = [this, error]() {
+        m_database.rollback();
+        if (error && error->isEmpty()) {
+            *error = QStringLiteral("Cannot validate vectors");
+        }
+        return 0;
+    };
+
+    QVector<QString> invalidChunkIds;
+    int valid = 0;
+    {
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral(
+            "SELECT v.chunk_id, v.dimension, v.vector "
+            "FROM chunk_vectors v JOIN chunks c ON c.chunk_id = v.chunk_id "
+            "WHERE v.build_id = ? AND v.document_hash = ? "
+            "AND c.document_hash = ? AND c.chunk_hash = v.chunk_hash"));
+        query.addBindValue(info.buildId);
+        query.addBindValue(document.contentHash);
+        query.addBindValue(document.contentHash);
+        if (!query.exec()) {
+            setError(error, databaseError(query));
+            m_database.rollback();
+            return 0;
+        }
+        while (query.next()) {
+            const int dimension = query.value(1).toInt();
+            QVector<float> vector;
+            if (dimension == info.dimension &&
+                decodeVector(query.value(2).toByteArray(), dimension,
+                             &vector)) {
+                ++valid;
+            } else {
+                invalidChunkIds.append(query.value(0).toString());
+            }
+        }
+    }
+    for (const QString& chunkId : invalidChunkIds) {
+        QSqlQuery remove(m_database);
+        remove.prepare(QStringLiteral(
+            "DELETE FROM chunk_vectors WHERE build_id = ? AND chunk_id = ?"));
+        remove.addBindValue(info.buildId);
+        remove.addBindValue(chunkId);
+        if (!remove.exec()) {
+            setError(error, databaseError(remove));
+            return rollback();
+        }
+    }
+    if (valid != info.chunkCount) {
+        QSqlQuery unpublish(m_database);
+        unpublish.prepare(QStringLiteral(
+            "DELETE FROM document_vector_state WHERE document_hash = ? "
+            "AND identity_key = ? AND published_build_id = ?"));
+        unpublish.addBindValue(document.contentHash);
+        unpublish.addBindValue(identityKey);
+        unpublish.addBindValue(info.buildId);
+        if (!unpublish.exec()) {
+            setError(error, databaseError(unpublish));
+            return rollback();
+        }
+        QSqlQuery abort(m_database);
+        abort.prepare(QStringLiteral(
+            "UPDATE vector_builds SET status = ? WHERE build_id = ?"));
+        abort.addBindValue(kBuildAborted);
+        abort.addBindValue(info.buildId);
+        if (!abort.exec()) {
+            setError(error, databaseError(abort));
+            return rollback();
+        }
+    }
+    if (!m_database.commit()) {
+        setError(error, databaseError(m_database));
+        m_database.rollback();
+        return 0;
+    }
+    return valid;
+}
+
+bool RagIndexStore::beginVectorBuild(const DocumentKey& document,
+                                     const RagEmbeddingIdentity& identity,
+                                     int expectedChunks, QString* buildId,
+                                     QString* error) {
+    setError(error, QString());
+    if (buildId) {
+        buildId->clear();
+    }
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    if (document.contentHash.isEmpty() || !identity.isResolved()) {
+        setError(error, QStringLiteral(
+                            "Document or embedding identity is incomplete"));
+        return false;
+    }
+    if (expectedChunks < 0) {
+        setError(error, QStringLiteral("Expected chunk count is invalid"));
+        return false;
+    }
+    const QString newBuildId =
+        QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString now =
+        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    QMutexLocker lock(&writeMutex());
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    auto rollback = [this, error](const QString& message) {
+        m_database.rollback();
+        setError(error, message);
+        return false;
+    };
+    QSqlQuery set(m_database);
+    set.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO vector_sets(identity_key, format_version, "
+        "provider, endpoint, model, revision, policy, dimension, updated_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, 0, ?)"));
+    set.addBindValue(identity.key());
+    set.addBindValue(vectorFormatVersion());
+    set.addBindValue(identity.provider);
+    set.addBindValue(identity.endpoint);
+    set.addBindValue(identity.model);
+    set.addBindValue(identity.revision);
+    set.addBindValue(identity.policy);
+    set.addBindValue(now);
+    if (!set.exec()) {
+        return rollback(databaseError(set));
+    }
+    QSqlQuery build(m_database);
+    build.prepare(QStringLiteral(
+        "INSERT INTO vector_builds(build_id, document_hash, identity_key, "
+        "format_version, status, expected_chunks, dimension, created_at, "
+        "updated_at) VALUES(?, ?, ?, ?, ?, ?, 0, ?, ?)"));
+    build.addBindValue(newBuildId);
+    build.addBindValue(document.contentHash);
+    build.addBindValue(identity.key());
+    build.addBindValue(vectorFormatVersion());
+    build.addBindValue(kBuildBuilding);
+    build.addBindValue(expectedChunks);
+    build.addBindValue(now);
+    build.addBindValue(now);
+    if (!build.exec()) {
+        return rollback(databaseError(build));
+    }
+    if (!m_database.commit()) {
+        return rollback(databaseError(m_database));
+    }
+    if (buildId) {
+        *buildId = newBuildId;
+    }
+    return true;
+}
+
+bool RagIndexStore::storeVectorBatch(const QString& buildId,
+                                     const QVector<VectorChunk>& chunks,
+                                     const RagCancellationToken& cancel,
+                                     QString* error) {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    if (buildId.isEmpty()) {
+        setError(error, QStringLiteral("Vector build id is empty"));
+        return false;
+    }
+    if (chunks.isEmpty()) {
+        return true;
+    }
+    int dimension = chunks.first().vector.size();
+    if (dimension <= 0) {
+        setError(error, QStringLiteral("Empty embedding"));
+        return false;
+    }
+    for (const VectorChunk& chunk : chunks) {
+        if (chunk.vector.size() != dimension || !vectorIsUsable(chunk.vector)) {
+            setError(error, QStringLiteral("Invalid embedding vector"));
+            return false;
+        }
+    }
+
+    QMutexLocker lock(&writeMutex());
+    if (cancel.isCancelled()) {
+        setError(error, QStringLiteral("Embedding cancelled"));
+        return false;
+    }
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    auto rollback = [this, error](const QString& message) {
+        m_database.rollback();
+        setError(error, message);
+        return false;
+    };
+
+    QString documentHash;
+    int buildDimension = 0;
+    int status = kBuildAborted;
+    {
+        QSqlQuery build(m_database);
+        build.prepare(QStringLiteral(
+            "SELECT document_hash, status, dimension FROM vector_builds "
+            "WHERE build_id = ?"));
+        build.addBindValue(buildId);
+        if (!build.exec()) {
+            return rollback(databaseError(build));
+        }
+        if (!build.next()) {
+            return rollback(QStringLiteral("Vector build does not exist"));
+        }
+        documentHash = build.value(0).toString();
+        status = build.value(1).toInt();
+        buildDimension = build.value(2).toInt();
+    }
+    if (status != kBuildBuilding) {
+        return rollback(QStringLiteral("Vector build is not open"));
+    }
+    if (buildDimension > 0 && buildDimension != dimension) {
+        return rollback(QStringLiteral("Embedding dimension changed"));
+    }
+
+    if (buildDimension == 0) {
+        QSqlQuery update(m_database);
+        update.prepare(QStringLiteral(
+            "UPDATE vector_builds SET dimension = ?, updated_at = ? "
+            "WHERE build_id = ?"));
+        update.addBindValue(dimension);
+        update.addBindValue(
+            QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        update.addBindValue(buildId);
+        if (!update.exec()) {
+            return rollback(databaseError(update));
+        }
+    }
+
+    QSqlQuery chunkCheck(m_database);
+    chunkCheck.prepare(QStringLiteral(
+        "SELECT 1 FROM chunks WHERE chunk_id = ? AND document_hash = ? "
+        "AND chunk_hash = ? LIMIT 1"));
+    QSqlQuery insert(m_database);
+    insert.prepare(QStringLiteral(
+        "INSERT OR REPLACE INTO chunk_vectors(build_id, document_hash, "
+        "chunk_id, chunk_hash, dimension, vector) VALUES(?, ?, ?, ?, ?, ?)"));
+    for (const VectorChunk& chunk : chunks) {
+        if (cancel.isCancelled()) {
+            return rollback(QStringLiteral("Embedding cancelled"));
+        }
+        chunkCheck.bindValue(0, chunk.chunkId);
+        chunkCheck.bindValue(1, documentHash);
+        chunkCheck.bindValue(2, chunk.chunkHash);
+        if (!chunkCheck.exec() || !chunkCheck.next()) {
+            return rollback(
+                chunkCheck.lastError().isValid()
+                    ? databaseError(chunkCheck)
+                    : QStringLiteral(
+                          "Chunk changed before embedding was saved"));
+        }
+        insert.bindValue(0, buildId);
+        insert.bindValue(1, documentHash);
+        insert.bindValue(2, chunk.chunkId);
+        insert.bindValue(3, chunk.chunkHash);
+        insert.bindValue(4, dimension);
+        insert.bindValue(5, encodeVector(chunk.vector));
+        if (!insert.exec()) {
+            return rollback(databaseError(insert));
+        }
+    }
+    {
+        QSqlQuery touch(m_database);
+        touch.prepare(QStringLiteral(
+            "UPDATE vector_builds SET updated_at = ? WHERE build_id = ?"));
+        touch.addBindValue(
+            QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+        touch.addBindValue(buildId);
+        if (!touch.exec()) {
+            return rollback(databaseError(touch));
+        }
+    }
+    if (!m_database.commit()) {
+        return rollback(databaseError(m_database));
+    }
+    return true;
+}
+
+bool RagIndexStore::publishVectorBuild(const QString& buildId,
+                                       const RagCancellationToken& cancel,
+                                       QString* error) {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    QMutexLocker lock(&writeMutex());
+    if (cancel.isCancelled()) {
+        setError(error, QStringLiteral("Embedding cancelled"));
+        return false;
+    }
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    auto rollback = [this, error](const QString& message) {
+        m_database.rollback();
+        setError(error, message);
+        return false;
+    };
+
+    QString documentHash;
+    QString identityKey;
+    int expectedChunks = 0;
+    int dimension = 0;
+    int formatVersion = 0;
+    int status = kBuildAborted;
+    {
+        QSqlQuery build(m_database);
+        build.prepare(QStringLiteral(
+            "SELECT document_hash, identity_key, expected_chunks, dimension, "
+            "format_version, status FROM vector_builds WHERE build_id = ?"));
+        build.addBindValue(buildId);
+        if (!build.exec()) {
+            return rollback(databaseError(build));
+        }
+        if (!build.next()) {
+            return rollback(QStringLiteral("Vector build does not exist"));
+        }
+        documentHash = build.value(0).toString();
+        identityKey = build.value(1).toString();
+        expectedChunks = build.value(2).toInt();
+        dimension = build.value(3).toInt();
+        formatVersion = build.value(4).toInt();
+        status = build.value(5).toInt();
+    }
+    if (status != kBuildBuilding) {
+        return rollback(QStringLiteral("Vector build is not open"));
+    }
+    if (formatVersion != vectorFormatVersion()) {
+        return rollback(QStringLiteral("Unsupported vector format"));
+    }
+    if (dimension <= 0) {
+        return rollback(QStringLiteral("Vector build dimension is unknown"));
+    }
+
+    int currentChunks = 0;
+    {
+        QSqlQuery chunks(m_database);
+        chunks.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM chunks WHERE document_hash = ?"));
+        chunks.addBindValue(documentHash);
+        if (!chunks.exec() || !chunks.next()) {
+            return rollback(databaseError(chunks));
+        }
+        currentChunks = chunks.value(0).toInt();
+    }
+    if (currentChunks != expectedChunks) {
+        return rollback(
+            QStringLiteral("Document chunks changed before publish"));
+    }
+
+    int covered = 0;
+    {
+        QSqlQuery coverage(m_database);
+        coverage.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM chunk_vectors v "
+            "JOIN chunks c ON c.chunk_id = v.chunk_id "
+            "WHERE v.build_id = ? AND v.document_hash = ? "
+            "AND c.document_hash = ? AND c.chunk_hash = v.chunk_hash "
+            "AND v.dimension = ?"));
+        coverage.addBindValue(buildId);
+        coverage.addBindValue(documentHash);
+        coverage.addBindValue(documentHash);
+        coverage.addBindValue(dimension);
+        if (!coverage.exec() || !coverage.next()) {
+            return rollback(databaseError(coverage));
+        }
+        covered = coverage.value(0).toInt();
+    }
+    if (covered != expectedChunks) {
+        return rollback(QStringLiteral("Vector coverage is incomplete"));
+    }
+
+    int setDimension = 0;
+    int setFormat = 0;
+    {
+        QSqlQuery set(m_database);
+        set.prepare(
+            QStringLiteral("SELECT dimension, format_version FROM vector_sets "
+                           "WHERE identity_key = ?"));
+        set.addBindValue(identityKey);
+        if (!set.exec()) {
+            return rollback(databaseError(set));
+        }
+        if (!set.next()) {
+            return rollback(
+                QStringLiteral("Vector identity metadata is missing"));
+        }
+        setDimension = set.value(0).toInt();
+        setFormat = set.value(1).toInt();
+    }
+    if (setFormat != vectorFormatVersion()) {
+        return rollback(QStringLiteral("Unsupported vector format"));
+    }
+    if (setDimension != 0 && setDimension != dimension) {
+        return rollback(
+            QStringLiteral("Embedding dimension conflicts with existing set"));
+    }
+
+    const QString now =
+        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs);
+    {
+        QSqlQuery updateSet(m_database);
+        updateSet.prepare(QStringLiteral(
+            "UPDATE vector_sets SET dimension = ?, updated_at = ? "
+            "WHERE identity_key = ?"));
+        updateSet.addBindValue(dimension);
+        updateSet.addBindValue(now);
+        updateSet.addBindValue(identityKey);
+        if (!updateSet.exec()) {
+            return rollback(databaseError(updateSet));
+        }
+    }
+    {
+        QSqlQuery complete(m_database);
+        complete.prepare(
+            QStringLiteral("UPDATE vector_builds SET status = ?, dimension = "
+                           "?, updated_at = ? "
+                           "WHERE build_id = ?"));
+        complete.addBindValue(kBuildComplete);
+        complete.addBindValue(dimension);
+        complete.addBindValue(now);
+        complete.addBindValue(buildId);
+        if (!complete.exec()) {
+            return rollback(databaseError(complete));
+        }
+    }
+    {
+        QSqlQuery state(m_database);
+        state.prepare(QStringLiteral(
+            "INSERT OR REPLACE INTO document_vector_state(document_hash, "
+            "identity_key, published_build_id, format_version, dimension, "
+            "chunk_count, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?)"));
+        state.addBindValue(documentHash);
+        state.addBindValue(identityKey);
+        state.addBindValue(buildId);
+        state.addBindValue(formatVersion);
+        state.addBindValue(dimension);
+        state.addBindValue(expectedChunks);
+        state.addBindValue(now);
+        if (!state.exec()) {
+            return rollback(databaseError(state));
+        }
+    }
+    if (cancel.isCancelled()) {
+        return rollback(QStringLiteral("Embedding cancelled"));
+    }
+    if (!m_database.commit()) {
+        return rollback(databaseError(m_database));
+    }
+    return true;
+}
+
+bool RagIndexStore::abortVectorBuild(const QString& buildId, QString* error) {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    QMutexLocker lock(&writeMutex());
+    QSqlQuery query(m_database);
+    query.prepare(
+        QStringLiteral("UPDATE vector_builds SET status = ?, updated_at = ? "
+                       "WHERE build_id = ? AND status = ?"));
+    query.addBindValue(kBuildAborted);
+    query.addBindValue(
+        QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    query.addBindValue(buildId);
+    query.addBindValue(kBuildBuilding);
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return false;
+    }
+    return true;
+}
+
+QVector<RagIndexStore::VectorChunk> RagIndexStore::chunksMissingVectorsForBuild(
+    const QString& buildId, int limit, QString* error) const {
     setError(error, {});
     QVector<VectorChunk> chunks;
+    QSqlQuery build(m_database);
+    build.prepare(QStringLiteral(
+        "SELECT document_hash FROM vector_builds WHERE build_id = ?"));
+    build.addBindValue(buildId);
+    if (!build.exec() || !build.next()) {
+        if (build.lastError().isValid()) {
+            setError(error, databaseError(build));
+        }
+        return chunks;
+    }
+    const QString documentHash = build.value(0).toString();
     QSqlQuery query(m_database);
     QString sql = QStringLiteral(
         "SELECT c.chunk_id, c.chunk_hash, c.text FROM chunks c "
-        "LEFT JOIN chunk_vectors v ON v.chunk_id = c.chunk_id "
-        "AND v.chunk_hash = c.chunk_hash AND v.model_id = ? "
-        "AND v.model_version = ? WHERE c.document_hash = ? "
-        "AND v.chunk_id IS NULL ORDER BY c.page_start, c.char_start");
-    if (limit > 0)
+        "LEFT JOIN chunk_vectors v ON v.build_id = ? "
+        "AND v.chunk_id = c.chunk_id AND v.chunk_hash = c.chunk_hash "
+        "WHERE c.document_hash = ? AND v.chunk_id IS NULL "
+        "ORDER BY c.page_start, c.char_start");
+    if (limit > 0) {
         sql += QStringLiteral(" LIMIT ?");
+    }
     query.prepare(sql);
-    query.addBindValue(model);
-    query.addBindValue(version);
-    query.addBindValue(document.contentHash);
-    if (limit > 0)
+    query.addBindValue(buildId);
+    query.addBindValue(documentHash);
+    if (limit > 0) {
         query.addBindValue(limit);
+    }
     if (!query.exec()) {
         setError(error, databaseError(query));
         return {};
@@ -1410,164 +2148,197 @@ QVector<RagIndexStore::VectorChunk> RagIndexStore::chunksMissingVectors(
 }
 
 bool RagIndexStore::storeVectors(const DocumentKey& document,
-                                 const QString& model, const QString& version,
+                                 const RagEmbeddingIdentity& identity,
                                  const QVector<VectorChunk>& chunks,
                                  const RagCancellationToken& cancel,
                                  QString* error) {
-    setError(error, {});
-    QMutexLocker lock(&writeMutex());
-    if (cancel.isCancelled()) {
-        setError(error, QStringLiteral("Embedding cancelled"));
+    if (chunks.isEmpty()) {
+        return true;
+    }
+    QString buildId;
+    if (!beginVectorBuild(document, identity, chunks.size(), &buildId, error)) {
         return false;
     }
-    if (!m_database.transaction()) {
-        setError(error, databaseError(m_database));
+    if (!storeVectorBatch(buildId, chunks, cancel, error)) {
+        QString abortError;
+        abortVectorBuild(buildId, &abortError);
         return false;
     }
-    if (!chunks.isEmpty()) {
-        const int dimension = chunks.first().vector.size();
-        if (dimension <= 0) {
-            m_database.rollback();
-            setError(error, QStringLiteral("Empty embedding"));
-            return false;
-        }
-        QSqlQuery removeIncompatible(m_database);
-        removeIncompatible.prepare(QStringLiteral(
-            "DELETE FROM chunk_vectors WHERE document_hash = ? "
-            "AND model_id = ? AND model_version = ? AND dimension <> ?"));
-        removeIncompatible.addBindValue(document.contentHash);
-        removeIncompatible.addBindValue(model);
-        removeIncompatible.addBindValue(version);
-        removeIncompatible.addBindValue(dimension);
-        if (!removeIncompatible.exec()) {
-            setError(error, databaseError(removeIncompatible));
-            m_database.rollback();
-            return false;
-        }
-    }
-    QSqlQuery chunkCheck(m_database);
-    chunkCheck.prepare(QStringLiteral(
-        "SELECT 1 FROM chunks WHERE chunk_id = ? AND document_hash = ? "
-        "AND chunk_hash = ? LIMIT 1"));
-    QSqlQuery query(m_database);
-    query.prepare(QStringLiteral(
-        "INSERT OR REPLACE INTO chunk_vectors "
-        "(document_hash, chunk_id, chunk_hash, model_id, model_version, "
-        "dimension, vector) VALUES(?, ?, ?, ?, ?, ?, ?)"));
-    for (const VectorChunk& chunk : chunks) {
-        if (cancel.isCancelled() || chunk.vector.isEmpty() ||
-            chunk.vector.size() != chunks.first().vector.size()) {
-            m_database.rollback();
-            setError(error,
-                     QStringLiteral("Embedding cancelled or empty vector"));
-            return false;
-        }
-        QByteArray bytes;
-        QDataStream stream(&bytes, QIODevice::WriteOnly);
-        stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
-        for (float value : chunk.vector) {
-            if (!std::isfinite(value)) {
-                m_database.rollback();
-                setError(error, QStringLiteral("Non-finite vector"));
-                return false;
-            }
-            stream << value;
-        }
-        chunkCheck.bindValue(0, chunk.chunkId);
-        chunkCheck.bindValue(1, document.contentHash);
-        chunkCheck.bindValue(2, chunk.chunkHash);
-        if (!chunkCheck.exec() || !chunkCheck.next()) {
-            m_database.rollback();
-            setError(error,
-                     chunkCheck.lastError().isValid()
-                         ? databaseError(chunkCheck)
-                         : QStringLiteral(
-                               "Chunk changed before embedding was saved"));
-            return false;
-        }
-        query.bindValue(0, document.contentHash);
-        query.bindValue(1, chunk.chunkId);
-        query.bindValue(2, chunk.chunkHash);
-        query.bindValue(3, model);
-        query.bindValue(4, version);
-        query.bindValue(5, chunk.vector.size());
-        query.bindValue(6, bytes);
-        if (!query.exec()) {
-            m_database.rollback();
-            setError(error, databaseError(query));
-            return false;
-        }
-    }
-    if (cancel.isCancelled()) {
-        m_database.rollback();
-        setError(error, QStringLiteral("Embedding cancelled"));
-        return false;
-    }
-    if (!m_database.commit()) {
-        setError(error, databaseError(m_database));
-        m_database.rollback();
+    if (!publishVectorBuild(buildId, cancel, error)) {
+        QString abortError;
+        abortVectorBuild(buildId, &abortError);
         return false;
     }
     return true;
 }
 
 QVector<RagIndexStore::VectorChunk> RagIndexStore::loadVectors(
-    const DocumentKey& document, const QString& model, const QString& version,
+    const DocumentKey& document, const RagEmbeddingIdentity& identity,
     QString* error) const {
     setError(error, {});
     QVector<VectorChunk> chunks;
+    PublishedVectorInfo info;
+    if (!publishedVectorInfo(document, identity, &info, error) || !info.found) {
+        return chunks;
+    }
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "SELECT v.chunk_id, v.chunk_hash, v.dimension, v.vector "
         "FROM chunk_vectors v JOIN chunks c ON c.chunk_id = v.chunk_id "
-        "WHERE c.document_hash = ? AND v.document_hash = ? "
-        "AND v.model_id = ? AND v.model_version = ? AND v.chunk_hash = "
-        "c.chunk_hash"));
+        "WHERE v.build_id = ? AND v.document_hash = ? "
+        "AND c.document_hash = ? AND c.chunk_hash = v.chunk_hash"));
+    query.addBindValue(info.buildId);
     query.addBindValue(document.contentHash);
     query.addBindValue(document.contentHash);
-    query.addBindValue(model);
-    query.addBindValue(version);
     if (!query.exec()) {
         setError(error, databaseError(query));
         return {};
     }
     while (query.next()) {
         const int dimension = query.value(2).toInt();
-        const QByteArray bytes = query.value(3).toByteArray();
-        if (dimension <= 0 || qint64(dimension) * 4 != bytes.size())
+        if (dimension != info.dimension) {
             continue;
+        }
+        QVector<float> vector;
+        if (!decodeVector(query.value(3).toByteArray(), dimension, &vector)) {
+            continue;
+        }
         VectorChunk chunk;
         chunk.chunkId = query.value(0).toString();
         chunk.chunkHash = query.value(1).toString();
-        QDataStream stream(bytes);
-        stream.setFloatingPointPrecision(QDataStream::SinglePrecision);
-        for (int i = 0; i < dimension; ++i) {
-            float value = 0;
-            stream >> value;
-            if (!std::isfinite(value))
-                break;
-            chunk.vector.append(value);
-        }
-        if (chunk.vector.size() == dimension)
-            chunks.append(std::move(chunk));
+        chunk.vector = std::move(vector);
+        chunks.append(std::move(chunk));
+    }
+    return chunks;
+}
+
+QVector<RagIndexStore::VectorChunk> RagIndexStore::chunksMissingVectors(
+    const DocumentKey& document, const RagEmbeddingIdentity& identity,
+    int limit, QString* error) const {
+    setError(error, {});
+    PublishedVectorInfo info;
+    if (!publishedVectorInfo(document, identity, &info, error)) {
+        return {};
+    }
+    if (info.found) {
+        return chunksMissingVectorsForBuild(info.buildId, limit, error);
+    }
+    QVector<VectorChunk> chunks;
+    QSqlQuery query(m_database);
+    QString sql = QStringLiteral(
+        "SELECT chunk_id, chunk_hash, text FROM chunks WHERE document_hash = ? "
+        "ORDER BY page_start, char_start");
+    if (limit > 0) {
+        sql += QStringLiteral(" LIMIT ?");
+    }
+    query.prepare(sql);
+    query.addBindValue(document.contentHash);
+    if (limit > 0) {
+        query.addBindValue(limit);
+    }
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return {};
+    }
+    while (query.next()) {
+        chunks.append({query.value(0).toString(),
+                       query.value(1).toString(),
+                       query.value(2).toString(),
+                       {}});
     }
     return chunks;
 }
 
 bool RagIndexStore::invalidateVectors(const DocumentKey& document,
-                                      const QString& model,
-                                      const QString& version, QString* error) {
+                                      const RagEmbeddingIdentity& identity,
+                                      QString* error) {
     setError(error, {});
+    if (!isOpen() || !identity.isResolved()) {
+        setError(error, QStringLiteral("Embedding identity is incomplete"));
+        return false;
+    }
     QMutexLocker lock(&writeMutex());
-    QSqlQuery query(m_database);
-    query.prepare(
-        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ? "
-                       "AND model_id = ? AND model_version = ?"));
-    query.addBindValue(document.contentHash);
-    query.addBindValue(model);
-    query.addBindValue(version);
-    if (!query.exec()) {
-        setError(error, databaseError(query));
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    QSqlQuery state(m_database);
+    state.prepare(QStringLiteral(
+        "DELETE FROM document_vector_state WHERE document_hash = ? "
+        "AND identity_key = ?"));
+    state.addBindValue(document.contentHash);
+    state.addBindValue(identity.key());
+    if (!state.exec()) {
+        m_database.rollback();
+        setError(error, databaseError(state));
+        return false;
+    }
+    QSqlQuery builds(m_database);
+    builds.prepare(
+        QStringLiteral("DELETE FROM vector_builds WHERE document_hash = ? "
+                       "AND identity_key = ?"));
+    builds.addBindValue(document.contentHash);
+    builds.addBindValue(identity.key());
+    if (!builds.exec()) {
+        m_database.rollback();
+        setError(error, databaseError(builds));
+        return false;
+    }
+    if (!m_database.commit()) {
+        m_database.rollback();
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    return true;
+}
+
+bool RagIndexStore::cleanupVectorBuilds(QString* error) {
+    setError(error, {});
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    QMutexLocker lock(&writeMutex());
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    const QString staleBefore = QDateTime::currentDateTimeUtc()
+                                    .addSecs(-24 * 3600)
+                                    .toString(Qt::ISODateWithMs);
+    const QString condition =
+        QStringLiteral("status = ? OR (status = ? AND updated_at < ?)");
+    {
+        QSqlQuery vectors(m_database);
+        vectors.prepare(
+            QStringLiteral("DELETE FROM chunk_vectors WHERE build_id IN "
+                           "(SELECT build_id FROM vector_builds WHERE ") +
+            condition + QStringLiteral(")"));
+        vectors.addBindValue(kBuildAborted);
+        vectors.addBindValue(kBuildBuilding);
+        vectors.addBindValue(staleBefore);
+        if (!vectors.exec()) {
+            m_database.rollback();
+            setError(error, databaseError(vectors));
+            return false;
+        }
+    }
+    {
+        QSqlQuery builds(m_database);
+        builds.prepare(QStringLiteral("DELETE FROM vector_builds WHERE ") +
+                       condition);
+        builds.addBindValue(kBuildAborted);
+        builds.addBindValue(kBuildBuilding);
+        builds.addBindValue(staleBefore);
+        if (!builds.exec()) {
+            m_database.rollback();
+            setError(error, databaseError(builds));
+            return false;
+        }
+    }
+    if (!m_database.commit()) {
+        m_database.rollback();
+        setError(error, databaseError(m_database));
         return false;
     }
     return true;
