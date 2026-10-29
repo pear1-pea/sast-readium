@@ -20,7 +20,7 @@
 namespace Rag {
 namespace {
 
-constexpr int kSchemaVersion = 3;
+constexpr int kSchemaVersion = 4;
 
 QString databaseError(const QSqlQuery& query) {
     return query.lastError().text();
@@ -309,6 +309,7 @@ bool RagIndexStore::createSchema(QString* error) {
                        "file_size INTEGER NOT NULL,"
                        "modified_time TEXT NOT NULL,"
                        "page_count INTEGER NOT NULL,"
+                       "extractor_policy TEXT NOT NULL DEFAULT '',"
                        "chunker_policy TEXT NOT NULL DEFAULT ''"
                        ")"),
         QStringLiteral(
@@ -516,6 +517,9 @@ bool RagIndexStore::initializeSchema(QString* error) {
     if (!ensureChunkerPolicyColumn(error)) {
         return false;
     }
+    if (!ensureExtractorPolicyColumn(error)) {
+        return false;
+    }
 
     QSqlQuery setVersion(m_database);
     if (!setVersion.exec(
@@ -576,6 +580,35 @@ bool RagIndexStore::ensureChunkerPolicyColumn(QString* error) {
     return true;
 }
 
+bool RagIndexStore::ensureExtractorPolicyColumn(QString* error) {
+    QSqlQuery columns(m_database);
+    if (!columns.exec(QStringLiteral("PRAGMA table_info(documents)"))) {
+        setError(error, databaseError(columns));
+        return false;
+    }
+    bool hasColumn = false;
+    while (columns.next()) {
+        if (columns.value(1).toString() == QStringLiteral("extractor_policy")) {
+            hasColumn = true;
+            break;
+        }
+    }
+    columns.finish();
+    if (hasColumn) {
+        return true;
+    }
+    // Indexes written before extraction had a policy cannot prove which
+    // extractor produced their text; the empty default never matches.
+    QSqlQuery alter(m_database);
+    if (!alter.exec(QStringLiteral(
+            "ALTER TABLE documents ADD COLUMN extractor_policy TEXT NOT NULL "
+            "DEFAULT ''"))) {
+        setError(error, databaseError(alter));
+        return false;
+    }
+    return true;
+}
+
 bool RagIndexStore::replaceDocument(const DocumentKey& document,
                                     const QVector<PdfChunk>& chunks,
                                     QString* error,
@@ -588,6 +621,18 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
 
 bool RagIndexStore::replaceDocument(const DocumentKey& document,
                                     const QVector<PdfChunk>& chunks,
+                                    const QString& chunkerPolicy,
+                                    QString* error,
+                                    const RagCancellationToken* cancellation) {
+    // An explicit empty string, not a null QString: the column is NOT NULL
+    // and INSERT OR IGNORE would silently drop the row for a NULL.
+    return replaceDocument(document, chunks, QStringLiteral(""), chunkerPolicy,
+                           error, cancellation);
+}
+
+bool RagIndexStore::replaceDocument(const DocumentKey& document,
+                                    const QVector<PdfChunk>& chunks,
+                                    const QString& extractorPolicy,
                                     const QString& chunkerPolicy,
                                     QString* error,
                                     const RagCancellationToken* cancellation) {
@@ -694,11 +739,13 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     QSqlQuery insertDocument(m_database);
     insertDocument.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO documents(document_hash, file_size, "
-        "modified_time, page_count, chunker_policy) VALUES(?, ?, ?, ?, ?)"));
+        "modified_time, page_count, extractor_policy, chunker_policy) "
+        "VALUES(?, ?, ?, ?, ?, ?)"));
     insertDocument.addBindValue(document.contentHash);
     insertDocument.addBindValue(document.fileSize);
     insertDocument.addBindValue(modifiedTime);
     insertDocument.addBindValue(document.pageCount);
+    insertDocument.addBindValue(extractorPolicy);
     insertDocument.addBindValue(chunkerPolicy);
     if (!insertDocument.exec()) {
         return rollback(databaseError(insertDocument));
@@ -707,11 +754,12 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     QSqlQuery updateDocument(m_database);
     updateDocument.prepare(
         QStringLiteral("UPDATE documents SET file_size = ?, modified_time = ?, "
-                       "page_count = ?, chunker_policy = ? "
-                       "WHERE document_hash = ?"));
+                       "page_count = ?, extractor_policy = ?, "
+                       "chunker_policy = ? WHERE document_hash = ?"));
     updateDocument.addBindValue(document.fileSize);
     updateDocument.addBindValue(modifiedTime);
     updateDocument.addBindValue(document.pageCount);
+    updateDocument.addBindValue(extractorPolicy);
     updateDocument.addBindValue(chunkerPolicy);
     updateDocument.addBindValue(document.contentHash);
     if (!updateDocument.exec()) {
@@ -777,8 +825,9 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     return true;
 }
 
-bool RagIndexStore::registerDocumentPath(const DocumentKey& document,
-                                         QString* error) {
+bool RagIndexStore::registerDocumentPath(
+    const DocumentKey& document, QString* error,
+    const RagCancellationToken* cancellation) {
     setError(error, QString());
     if (!isOpen()) {
         setError(error, QStringLiteral("Index store is not open"));
@@ -790,6 +839,12 @@ bool RagIndexStore::registerDocumentPath(const DocumentKey& document,
     }
 
     QMutexLocker writeLock(&writeMutex());
+    // Serialised with clearAll(): a job cancelled by the clear must not add a
+    // path back after the database was emptied.
+    if (cancellation && cancellation->isCancelled()) {
+        setError(error, QStringLiteral("Indexing cancelled"));
+        return false;
+    }
     QSqlQuery query(m_database);
     query.prepare(QStringLiteral(
         "INSERT OR IGNORE INTO document_paths(document_hash, canonical_path) "
@@ -799,6 +854,123 @@ bool RagIndexStore::registerDocumentPath(const DocumentKey& document,
     if (!query.exec()) {
         setError(error, databaseError(query));
         return false;
+    }
+    return true;
+}
+
+bool RagIndexStore::retargetDocumentPath(
+    const DocumentKey& document, QString* error,
+    const RagCancellationToken* cancellation) {
+    setError(error, QString());
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    if (document.contentHash.isEmpty() || document.canonicalPath.isEmpty()) {
+        setError(error, QStringLiteral("Document identity is incomplete"));
+        return false;
+    }
+    if (cancellation && cancellation->isCancelled()) {
+        setError(error, QStringLiteral("Indexing cancelled"));
+        return false;
+    }
+
+    QMutexLocker writeLock(&writeMutex());
+    if (cancellation && cancellation->isCancelled()) {
+        setError(error, QStringLiteral("Indexing cancelled"));
+        return false;
+    }
+
+    QStringList staleHashes;
+    bool targetMapped = false;
+    {
+        QSqlQuery query(m_database);
+        query.prepare(QStringLiteral(
+            "SELECT document_hash FROM document_paths WHERE canonical_path = "
+            "?"));
+        query.addBindValue(document.canonicalPath);
+        if (!query.exec()) {
+            setError(error, databaseError(query));
+            return false;
+        }
+        while (query.next()) {
+            const QString hash = query.value(0).toString();
+            if (hash == document.contentHash) {
+                targetMapped = true;
+            } else {
+                staleHashes.append(hash);
+            }
+        }
+    }
+    // Reopening a path that already points at the cached content is a read-only
+    // no-op; avoid a write transaction on the common path.
+    if (staleHashes.isEmpty() && targetMapped) {
+        return true;
+    }
+
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    auto rollback = [this, error](const QString& message) {
+        m_database.rollback();
+        setError(error, message);
+        return false;
+    };
+
+    // The cache decision may have raced a clear or a delete.
+    {
+        QSqlQuery target(m_database);
+        target.prepare(
+            QStringLiteral("SELECT 1 FROM documents WHERE document_hash = ?"));
+        target.addBindValue(document.contentHash);
+        if (!target.exec()) {
+            return rollback(databaseError(target));
+        }
+        if (!target.next()) {
+            return rollback(QStringLiteral("Cached index is missing"));
+        }
+    }
+
+    for (const QString& hash : staleHashes) {
+        QSqlQuery removePath(m_database);
+        removePath.prepare(
+            QStringLiteral("DELETE FROM document_paths WHERE document_hash = ? "
+                           "AND canonical_path = ?"));
+        removePath.addBindValue(hash);
+        removePath.addBindValue(document.canonicalPath);
+        if (!removePath.exec()) {
+            return rollback(databaseError(removePath));
+        }
+
+        QSqlQuery remainingPaths(m_database);
+        remainingPaths.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM document_paths WHERE document_hash = ?"));
+        remainingPaths.addBindValue(hash);
+        if (!remainingPaths.exec() || !remainingPaths.next()) {
+            return rollback(databaseError(remainingPaths));
+        }
+        const int remaining = remainingPaths.value(0).toInt();
+        remainingPaths.finish();
+        if (remaining == 0 && !deleteContentForHash(hash, error)) {
+            return rollback(error && !error->isEmpty()
+                                ? *error
+                                : QStringLiteral("Cannot delete stale index"));
+        }
+    }
+
+    QSqlQuery insertPath(m_database);
+    insertPath.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO document_paths(document_hash, canonical_path) "
+        "VALUES(?, ?)"));
+    insertPath.addBindValue(document.contentHash);
+    insertPath.addBindValue(document.canonicalPath);
+    if (!insertPath.exec()) {
+        return rollback(databaseError(insertPath));
+    }
+
+    if (!m_database.commit()) {
+        return rollback(databaseError(m_database));
     }
     return true;
 }
@@ -1026,6 +1198,52 @@ bool RagIndexStore::clearAll(QString* error) {
         qWarning() << "RAG: cannot disable secure_delete:"
                    << databaseError(disableSecureDelete);
     }
+    return true;
+}
+
+bool RagIndexStore::cachedDocumentInfo(const QString& contentHash,
+                                       CachedDocumentInfo* info,
+                                       QString* error) const {
+    setError(error, QString());
+    if (info) {
+        *info = {};
+    }
+    if (!info) {
+        setError(error, QStringLiteral("Cache info output is null"));
+        return false;
+    }
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return false;
+    }
+    if (contentHash.isEmpty()) {
+        setError(error, QStringLiteral("Document content hash is empty"));
+        return false;
+    }
+
+    QSqlQuery query(m_database);
+    query.prepare(
+        QStringLiteral("SELECT d.page_count, d.extractor_policy, "
+                       "d.chunker_policy, "
+                       "(SELECT COUNT(*) FROM chunks c "
+                       " WHERE c.document_hash = d.document_hash), "
+                       "(SELECT COUNT(*) FROM chunks_fts f "
+                       " WHERE f.document_hash = d.document_hash) "
+                       "FROM documents d WHERE d.document_hash = ?"));
+    query.addBindValue(contentHash);
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return false;
+    }
+    if (!query.next()) {
+        return true;
+    }
+    info->found = true;
+    info->pageCount = query.value(0).toInt();
+    info->extractorPolicy = query.value(1).toString();
+    info->chunkerPolicy = query.value(2).toString();
+    info->chunkCount = query.value(3).toInt();
+    info->ftsChunkCount = query.value(4).toInt();
     return true;
 }
 

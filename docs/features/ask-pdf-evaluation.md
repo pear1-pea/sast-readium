@@ -185,6 +185,69 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-evidence-basel
 超时/降级在真实旧版服务上的表现，均需要重启应用手工验收。`/api/show` 的截止
 与取消路径已用本地 HTTP fixture 覆盖；真实服务只验证了正常能力返回。
 
+## 第五批：缓存检查前置
+
+日期：2026-10-29。基线为已合并的 `224e1fa`，本次改动在该提交之上。
+
+- 身份检查与提取分离：`PdfTextExtractor::identifyFile()` 只读取文件一次、分块计算
+  SHA-256，并在 hash 前后核对大小与修改时间；`extractFile(file, context, identity)`
+  复用已验证的身份，不再计算第二个 hash。旧的 `extractFile()` 保留为便捷入口。
+- coordinator 先把状态置为 `CheckingCache`，身份确认后立即查询 `documents` 缓存；
+  命中要求 contentHash、extractor policy（`pdf-text-v2+poppler-<version>`）、
+  chunker policy、页数、chunk 数和可查询的 FTS 行全部有效。注册路径前再核对一次
+  文件快照；命中通过 `retargetDocumentPath` 删除同路径的旧内容映射，并在旧内容
+  没有其他路径时清理它，然后恢复页数/块数并直接 `Ready`，不加载 Poppler、不切分、
+  不写索引。未命中、策略不符、缓存不完整或强制重建才进入
+  `Extracting → Chunking → Indexing`，阶段序号同步后移（最终为 5）。
+- 数据库打开/查询失败按 `Database` 失败处理，不再落入重建；缓存命中注册路径时
+  在写锁内检查取消，避免与清空索引并发写回；未命中路径在全文解析期间关闭数据库
+  连接，提交前再打开。
+- 文件检查点：hash 前、hash 后、缓存查询后、提取后、事务提交前；发现文件变化
+  返回 `FileChanged`，不写新索引，旧索引保留。失败/取消不自动重试。
+- 索引 schema 升到 v4，新增 `extractor_policy`；旧库迁移后策略为空，因此每个
+  文档会重建一次。chunker policy 仍单独记录。重建会替换 chunks，配置了 embedding
+  的文档其向量也会重新生成，这是一次性升级成本。
+- 增加可注入的 `RagIndexJobHooks`（identify/extract）仅用于测试和基准，生产路径
+  不设置。
+
+自动化验收（`tests/unit/test_rag_coordinator.cpp`、`test_rag_p0.cpp`、
+`test_rag_p1.cpp`）：
+
+- 首次索引、缓存重开（身份检查 1 次、提取 0 次、无 Extracting/Chunking/Indexing
+  状态）、强制重建（即使命中仍提取）。
+- 同内容不同路径复用并保留两条路径映射；同路径内容变化（大小与 mtime 保持不变）
+  不复用；chunker 或 extractor 策略变化重建；chunks 或 FTS 行缺失重建。
+- 路径改指向已缓存内容时清理旧内容映射；缓存查询后文件变化不注册路径；数据库
+  故障不伪装成 cache miss；hash 阶段取消不提取、不写入；提取期间文件变化保留旧
+  索引；清空索引与阻塞中的旧任务并发时，旧任务不会把路径写回。
+- 取消、关闭、重建的旧结果由既有 jobId/generation 检查丢弃。
+
+性能对比方法：macOS arm64、Qt 6.11.1、Release、关闭 embedding；三份固定 PDF
+（2 页小文件、300 页普通文本、80 页双栏混排）；每种场景 3 次取中位数；RSS 来自
+`/usr/bin/time -l` 的 maximum resident set size；重开场景的文件系统缓存已被首次
+索引预热。表中时间单位 ms，内存单位 MB。
+
+| PDF | 场景 | 改动前 Ready | 改动后 Ready | 改动前 RSS | 改动后 RSS |
+| --- | --- | --- | --- | --- | --- |
+| 2 页 | 首次索引 | 22 | 25 | 26.0 | 26.2 |
+| 2 页 | 缓存重开 | 15 | 10 | 25.6 | 24.5 |
+| 300 页 | 首次索引 | 1881 | 1865 | 81.4 | 81.6 |
+| 300 页 | 缓存重开 | 1275 | 17 | 49.3 | 26.3 |
+| 80 页双栏 | 首次索引 | 1171 | 1163 | 58.7 | 58.8 |
+| 80 页双栏 | 缓存重开 | 802 | 15 | 39.6 | 25.1 |
+
+改动后重开路径的 identity 耗时为 7 ms（300 页）、4 ms（80 页）、<1 ms（2 页），
+提取耗时均为 0；首次索引的总耗时与改动前在噪声范围内，说明没有增加完整扫描。
+收益随解析成本增长：本机 300 页样本重开从 1275 ms 降到 17 ms，RSS 从 49.3 MB
+降到 26.3 MB。不同轮次之间系统负载会改变绝对时间（上一轮基线为 860 ms），所以
+以上数据全部来自同一轮 3 次中位数，只用于确认量级，不作为其他环境的固定比例。
+
+验证：`cmake --build build --config Release` 通过；`ctest` 28/28 通过；
+`pre-commit run --all-files` 通过。
+
+仍无法自动验证：真实 PDF 的复杂字体/表格解析成本、文件系统冷缓存下的 identity
+开销、刻意保持大小与 mtime 的并发改写，以及 UI 内手工打开/切 tab/取消的完整流程。
+
 ## 未完成与限制
 
 - 合成文本绕过 PDF 解析，没有测试表格阅读顺序、OCR、真实 embedding 或模型回答。

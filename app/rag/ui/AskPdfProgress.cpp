@@ -28,7 +28,7 @@ AskPdfProgressView askPdfProgressView(const AskPdfProgressInput& input) {
         case RagIndexState::CheckingCache:
             view.visible = true;
             view.indeterminate = true;
-            view.text = QStringLiteral("正在检查索引缓存...");
+            view.text = QStringLiteral("正在校验文件与索引缓存...");
             return view;
         case RagIndexState::Extracting: {
             view.visible = true;

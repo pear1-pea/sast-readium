@@ -103,3 +103,7 @@
 生成带入半截引用标记、缩略图复制弹出模态提示；构建通过、`ctest` 28/28 通过、
 `pre-commit` 通过；细节见[第四批记录](ask-pdf-evaluation.md)。真实 PDF 与真实
 Ollama 的行为仍需手工验收。
+
+第五批（缓存检查前置）：身份检查与提取分离，缓存命中不再加载 Poppler；新增
+extractor policy、文件快照检查与旧任务写回保护。构建通过、`ctest` 28/28 通过、
+`pre-commit` 通过；性能与验收细节见[第五批记录](ask-pdf-evaluation.md)。

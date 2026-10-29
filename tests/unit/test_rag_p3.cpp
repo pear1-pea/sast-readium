@@ -533,6 +533,11 @@ void TestRagP3::askPdfStateCopy() {
     QVERIFY(view.title.contains(QStringLiteral("本地索引")));
     QCOMPARE(view.secondaryAction, AskPdfStateAction::ClearIndex);
 
+    input.failureReason = RagIndexFailureReason::FileChanged;
+    view = askPdfStateView(input);
+    QVERIFY(view.title.contains(QStringLiteral("发生了变化")));
+    QCOMPARE(view.primaryAction, AskPdfStateAction::RebuildIndex);
+
     input.indexState = RagIndexState::Unsupported;
     input.failureReason = RagIndexFailureReason::ScannedImage;
     view = askPdfStateView(input);
@@ -576,10 +581,16 @@ void TestRagP3::askPdfStatePanelActions() {
 void TestRagP3::askPdfProgressCopy() {
     AskPdfProgressInput input;
     input.embeddingsEnabled = true;
+    input.indexState = RagIndexState::CheckingCache;
+    auto view = askPdfProgressView(input);
+    QVERIFY(view.visible);
+    QVERIFY(view.indeterminate);
+    QVERIFY(view.text.contains(QStringLiteral("校验文件")));
+
     input.indexState = RagIndexState::Extracting;
     input.totalPages = 12;
     input.processedPages = 3;
-    auto view = askPdfProgressView(input);
+    view = askPdfProgressView(input);
     QVERIFY(view.visible);
     QVERIFY(!view.indeterminate);
     // Stage-local progress: 3 of 12 pages is 25%, not a cumulative 15%.

@@ -71,16 +71,46 @@ stage so a count of zero never looks like a finished bar:
 
 | Phase | Progress |
 | --- | --- |
-| 1/4 Extracting text | `提取 N/M 页`, N/M of the pages |
-| Checking cache | indeterminate; currently runs after extraction |
+| Checking cache | indeterminate; hashes the file and verifies the cached index |
+| 1/4 Extracting text | `提取 N/M 页`, N/M of the pages (cache miss only) |
 | 2/4 Chunking | indeterminate (`正在切分文本`); there is no reliable per-page count |
 | 3/4 Writing the FTS index | indeterminate (`正在写入索引`) |
 | 4/4 Generating vectors | `向量 N/M 个文本块`, N/M of the chunks; indeterminate while pending |
 
-Without embeddings the pipeline reports three stages. The cache is consulted
-after the full text extraction, so a cached document still shows the extraction
-counters before it jumps to ready; moving that check ahead of extraction is the
-next planned change.
+Without embeddings the pipeline reports three stages.
+
+Indexing verifies the file identity first: the worker reads the whole file once
+in the background, computes its SHA-256, and checks the size and modification
+time before and after hashing. It then looks up the content hash in
+`documents`; a hit must also match the stored extractor and chunker policies,
+have a positive page count, contain at least one chunk and have searchable FTS
+rows. Before registering the path the snapshot is checked once more, so a file
+replaced during the database work fails with `FileChanged` instead of mapping
+the path to old content. On a hit the coordinator retargets the current
+canonical path (pruning mappings to older content and that content when no
+other path references it), restores the page and chunk counts from the cache,
+and goes straight to `Ready` without loading Poppler, chunking or writing an
+index. A miss, a policy change, an incomplete cache or a forced rebuild
+continues with extraction, chunking and the transactional index write (the
+database connection is closed during the parse). Database errors fail the task
+instead of being treated as a cache miss.
+
+The same content indexed through two paths shares one content index; the second
+path only adds a mapping. A rebuild rechecks the file snapshot after extraction
+and immediately before the transaction, and a changed file fails with
+`FileChanged` while the previous index is left untouched. Because extraction
+and the hash read the same path rather than one captured snapshot, a concurrent
+rewrite that preserves both size and modification time is not detected; the
+file is still read in full, so a file replaced before the task starts is
+detected by its hash.
+
+The index schema stores the extractor policy
+(`pdf-text-v2+poppler-<version>`) and the chunker policy. Databases created
+before those policies existed migrate and rebuild each document once, because
+an index without a recorded policy cannot prove it is compatible. Because
+`replaceDocument` replaces chunks, the stored vectors for that content are
+regenerated as well; this is a one-time upgrade cost for documents with
+embeddings configured.
 
 Worker threads report progress through `RagJobContext::onProgress`; both the
 worker and the coordinator throttle updates to roughly one publish per 100 ms

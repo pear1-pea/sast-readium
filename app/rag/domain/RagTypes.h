@@ -180,6 +180,7 @@ enum class RagIndexFailureReason {
     NoPages,
     ScannedImage,
     Database,
+    FileChanged,
     Unknown
 };
 

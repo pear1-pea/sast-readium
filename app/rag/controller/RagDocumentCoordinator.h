@@ -15,10 +15,24 @@
 #include "rag/domain/RagConversation.h"
 #include "rag/domain/RagTypes.h"
 #include "rag/embedding/EmbeddingProvider.h"
+#include "rag/extract/PdfTextExtractor.h"
 
 class DocumentModel;
 
 namespace Rag {
+
+/**
+ * Narrow seams for the indexing worker. Production code leaves both empty and
+ * uses PdfTextExtractor directly; tests inject them to count extraction runs
+ * and to create deterministic file-change/cancel checkpoints.
+ */
+struct RagIndexJobHooks {
+    std::function<PdfIdentityCheckResult(const QString&, const RagJobContext&)>
+        identify;
+    std::function<PdfTextExtractionResult(const QString&, const RagJobContext&,
+                                          const PdfIdentityCheckResult&)>
+        extract;
+};
 
 class RagDocumentCoordinator : public QObject {
     Q_OBJECT
@@ -35,7 +49,8 @@ public:
         QObject* parent = nullptr, ChatProviderFactory chatProviderFactory = {},
         EmbeddingProviderFactory embeddingProviderFactory = {},
         RagSettings settings = {},
-        std::shared_ptr<RagConversationStore> conversationStore = {});
+        std::shared_ptr<RagConversationStore> conversationStore = {},
+        RagIndexJobHooks indexHooks = {});
     ~RagDocumentCoordinator() override;
 
     RagDocumentSnapshot currentSnapshot() const;
@@ -145,6 +160,7 @@ private:
     QHash<QString, RagEvidence> m_validCitations;
     ChatProviderFactory m_chatProviderFactory;
     EmbeddingProviderFactory m_embeddingProviderFactory;
+    RagIndexJobHooks m_indexHooks;
     RagSettings m_settings;
     bool m_clearing = false;
     bool m_deletingCurrent = false;

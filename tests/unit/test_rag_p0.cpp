@@ -101,6 +101,9 @@ class TestRagP0 : public QObject {
 
 private slots:
     void testPdfTextExtraction();
+    void testIdentityCheckDoesNotExtract();
+    void testIdentityCheckCancellation();
+    void testIdentityRejectsDifferentPath();
     void testExtractionCancellation();
     void testChunkingPreservesLocations();
     void testChunkerCoversTextAtEveryConfiguration();
@@ -134,6 +137,91 @@ void TestRagP0::testPdfTextExtraction() {
                                                     Qt::CaseInsensitive));
     QVERIFY(!result.pages.first().textBoxes.isEmpty());
     QVERIFY(result.pages.first().textBoxes.first().charLength > 0);
+}
+
+void TestRagP0::testIdentityCheckDoesNotExtract() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = writeTestPdf(directory);
+    QVERIFY(!path.isEmpty());
+
+    RagJobContext context;
+    context.jobId = QStringLiteral("identity-test");
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(path, context);
+
+    QVERIFY2(identity.success, qPrintable(identity.error));
+    QVERIFY(identity.document.hasContentHash());
+    QCOMPARE(identity.document.pageCount, 0);
+    QVERIFY(identity.document.fileSize > 0);
+    QVERIFY(identity.document.modifiedTime.isValid());
+    QCOMPARE(identity.document.canonicalPath,
+             QFileInfo(path).canonicalFilePath());
+
+    // Identity only hashes: a non-PDF file is still identified successfully.
+    const QString textPath = directory.filePath(QStringLiteral("plain.txt"));
+    {
+        QFile file(textPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("not a pdf"), qint64(9));
+    }
+    const PdfIdentityCheckResult textIdentity =
+        PdfTextExtractor::identifyFile(textPath, context);
+    QVERIFY(textIdentity.success);
+    QVERIFY(textIdentity.document.hasContentHash());
+    QCOMPARE(textIdentity.document.pageCount, 0);
+
+    // Extraction reuses the verified hash and only adds the parsed pages.
+    const PdfTextExtractionResult extraction =
+        PdfTextExtractor::extractFile(path, context, identity);
+    QVERIFY2(extraction.success, qPrintable(extraction.error));
+    QCOMPARE(extraction.document.contentHash, identity.document.contentHash);
+    QCOMPARE(extraction.document.pageCount, 1);
+
+    // An identity that was not produced by identifyFile() is rejected.
+    PdfIdentityCheckResult unverified;
+    unverified.document = identity.document;
+    const PdfTextExtractionResult rejected =
+        PdfTextExtractor::extractFile(path, context, unverified);
+    QVERIFY(!rejected.success);
+    QCOMPARE(rejected.error,
+             QStringLiteral("Document identity is not verified"));
+}
+
+void TestRagP0::testIdentityRejectsDifferentPath() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString first = writeTestPdf(directory);
+    QVERIFY(!first.isEmpty());
+    const QString second =
+        directory.filePath(QStringLiteral("identity-other.pdf"));
+    QVERIFY(QFile::copy(first, second));
+
+    RagJobContext context;
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(first, context);
+    QVERIFY(identity.success);
+
+    const PdfTextExtractionResult result =
+        PdfTextExtractor::extractFile(second, context, identity);
+    QVERIFY(!result.success);
+    QCOMPARE(result.error,
+             QStringLiteral("Document identity does not match the file path"));
+}
+
+void TestRagP0::testIdentityCheckCancellation() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = writeTestPdf(directory);
+    QVERIFY(!path.isEmpty());
+
+    RagJobContext context;
+    context.cancellation.cancel();
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(path, context);
+    QVERIFY(!identity.success);
+    QCOMPARE(identity.error, QStringLiteral("Extraction cancelled"));
+    QVERIFY(identity.document.contentHash.isEmpty());
 }
 
 void TestRagP0::testExtractionCancellation() {

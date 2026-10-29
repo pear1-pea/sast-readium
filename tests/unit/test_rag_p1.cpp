@@ -23,6 +23,8 @@ private slots:
     void testSharedContentKeepsOtherPathIndex();
     void testSchemaMigratesLegacyDocuments();
     void testChunkerPolicyInvalidatesIndex();
+    void testCachedDocumentInfoAndCancelledPathRegistration();
+    void testRetargetDocumentPathPrunesStaleContent();
     void testIndexFileIsOwnerOnly();
     void testClearAllRemovesTextBytes();
     void testConcurrentWritersAreSerialized();
@@ -291,6 +293,163 @@ void TestRagP1::testChunkerPolicyInvalidatesIndex() {
     QVERIFY2(store.replaceDocument(document, {chunk}, &error),
              qPrintable(error));
     QVERIFY(!store.documentMatchesChunkerPolicy(document, current, &error));
+}
+
+void TestRagP1::testCachedDocumentInfoAndCancelledPathRegistration() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString databasePath =
+        directory.filePath(QStringLiteral("cache-info.sqlite"));
+
+    RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+
+    DocumentKey document;
+    document.canonicalPath = QStringLiteral("/tmp/cache-info.pdf");
+    document.contentHash = QStringLiteral("cache-info");
+    document.pageCount = 3;
+
+    PdfChunk chunk;
+    chunk.id = QStringLiteral("cache-info-chunk");
+    chunk.document = document;
+    chunk.text = QStringLiteral("cache metadata evidence");
+    chunk.chunkHash = QStringLiteral("cache-info-chunk-hash");
+
+    QVERIFY2(store.replaceDocument(document, {chunk},
+                                   QStringLiteral("extractor-alpha"),
+                                   QStringLiteral("policy-alpha"), &error),
+             qPrintable(error));
+
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(info.found);
+    QCOMPARE(info.pageCount, 3);
+    QCOMPARE(info.chunkCount, 1);
+    QCOMPARE(info.extractorPolicy, QStringLiteral("extractor-alpha"));
+    QCOMPARE(info.chunkerPolicy, QStringLiteral("policy-alpha"));
+    QCOMPARE(info.ftsChunkCount, 1);
+
+    // A missing hash is a normal miss, not a database error.
+    QVERIFY(store.cachedDocumentInfo(QStringLiteral("missing"), &info, &error));
+    QVERIFY(!info.found);
+    QVERIFY(error.isEmpty());
+
+    // A cancelled registration must not add a second path.
+    DocumentKey second = document;
+    second.canonicalPath = QStringLiteral("/tmp/cache-info-b.pdf");
+    RagCancellationToken cancelled;
+    cancelled.cancel();
+    QVERIFY(!store.registerDocumentPath(second, &error, &cancelled));
+    QCOMPARE(error, QStringLiteral("Indexing cancelled"));
+
+    const QString connectionName = QStringLiteral("rag-cache-info-count");
+    int paths = -1;
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(
+            QStringLiteral("QSQLITE"), connectionName);
+        database.setDatabaseName(databasePath);
+        QVERIFY(database.open());
+        QSqlQuery query(database);
+        query.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM document_paths WHERE document_hash = ?"));
+        query.addBindValue(document.contentHash);
+        QVERIFY(query.exec());
+        QVERIFY(query.next());
+        paths = query.value(0).toInt();
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+    QCOMPARE(paths, 1);
+
+    store.close();
+    QVERIFY(!store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(!error.isEmpty());
+}
+
+void TestRagP1::testRetargetDocumentPathPrunesStaleContent() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString databasePath =
+        directory.filePath(QStringLiteral("retarget.sqlite"));
+
+    RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+
+    DocumentKey first;
+    first.canonicalPath = QStringLiteral("/tmp/retarget-a.pdf");
+    first.contentHash = QStringLiteral("retarget-a");
+    first.pageCount = 1;
+    PdfChunk firstChunk;
+    firstChunk.id = QStringLiteral("retarget-a-chunk");
+    firstChunk.document = first;
+    firstChunk.text = QStringLiteral("alpha content at the old path");
+    firstChunk.chunkHash = QStringLiteral("retarget-a-chunk-hash");
+    QVERIFY2(
+        store.replaceDocument(first, {firstChunk}, QStringLiteral("extractor"),
+                              QStringLiteral("chunker"), &error),
+        qPrintable(error));
+
+    DocumentKey second;
+    second.canonicalPath = QStringLiteral("/tmp/retarget-b.pdf");
+    second.contentHash = QStringLiteral("retarget-b");
+    second.pageCount = 1;
+    PdfChunk secondChunk;
+    secondChunk.id = QStringLiteral("retarget-b-chunk");
+    secondChunk.document = second;
+    secondChunk.text = QStringLiteral("bravo content at the cached path");
+    secondChunk.chunkHash = QStringLiteral("retarget-b-chunk-hash");
+    QVERIFY2(store.replaceDocument(second, {secondChunk},
+                                   QStringLiteral("extractor"),
+                                   QStringLiteral("chunker"), &error),
+             qPrintable(error));
+    QCOMPARE(store.documentCount(&error), 2);
+
+    DocumentKey claim = second;
+    claim.canonicalPath = first.canonicalPath;
+    RagCancellationToken cancelled;
+    cancelled.cancel();
+    QVERIFY(!store.retargetDocumentPath(claim, &error, &cancelled));
+    QCOMPARE(error, QStringLiteral("Indexing cancelled"));
+    QCOMPARE(store.documentCount(&error), 2);
+
+    QVERIFY2(store.retargetDocumentPath(claim, &error), qPrintable(error));
+    // The old content lost its only path and was pruned.
+    QCOMPARE(store.documentCount(&error), 1);
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(first.contentHash, &info, &error));
+    QVERIFY(!info.found);
+    QVERIFY(store.cachedDocumentInfo(second.contentHash, &info, &error));
+    QVERIFY(info.found);
+
+    const QString connectionName = QStringLiteral("rag-retarget-count");
+    int oldPaths = -1;
+    int cachedPaths = -1;
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(
+            QStringLiteral("QSQLITE"), connectionName);
+        database.setDatabaseName(databasePath);
+        QVERIFY(database.open());
+        QSqlQuery query(database);
+        query.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM document_paths WHERE document_hash = ?"));
+        query.addBindValue(first.contentHash);
+        QVERIFY(query.exec());
+        QVERIFY(query.next());
+        oldPaths = query.value(0).toInt();
+        query.finish();
+        query.prepare(QStringLiteral(
+            "SELECT COUNT(*) FROM document_paths WHERE document_hash = ?"));
+        query.addBindValue(second.contentHash);
+        QVERIFY(query.exec());
+        QVERIFY(query.next());
+        cachedPaths = query.value(0).toInt();
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+    QCOMPARE(oldPaths, 0);
+    QCOMPARE(cachedPaths, 2);
 }
 
 void TestRagP1::testIndexFileIsOwnerOnly() {

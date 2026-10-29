@@ -52,6 +52,15 @@ bool isIndexingState(RagIndexState state) {
            state == RagIndexState::Extracting ||
            state == RagIndexState::Chunking || state == RagIndexState::Indexing;
 }
+/** The file must still be the snapshot the identity was computed from. */
+bool fileSnapshotMatches(const DocumentKey& document) {
+    if (document.canonicalPath.isEmpty()) {
+        return false;
+    }
+    const QFileInfo info(document.canonicalPath);
+    return info.exists() && info.isFile() && info.size() == document.fileSize &&
+           info.lastModified() == document.modifiedTime;
+}
 
 QThreadPool& embeddingPool() {
     static QThreadPool pool;
@@ -65,17 +74,19 @@ RagDocumentCoordinator::RagDocumentCoordinator(
     DocumentModel* documentModel, QString databasePath, QObject* parent,
     ChatProviderFactory chatProviderFactory,
     EmbeddingProviderFactory embeddingProviderFactory, RagSettings settings,
-    std::shared_ptr<RagConversationStore> conversationStore)
+    std::shared_ptr<RagConversationStore> conversationStore,
+    RagIndexJobHooks indexHooks)
     : QObject(parent),
       m_documentModel(documentModel),
       m_databasePath(databasePath.isEmpty() ? defaultDatabasePath()
                                             : std::move(databasePath)),
-      m_chatProviderFactory(std::move(chatProviderFactory)),
-      m_embeddingProviderFactory(std::move(embeddingProviderFactory)),
-      m_settings(settings.normalized()),
       m_conversationStore(conversationStore
                               ? std::move(conversationStore)
-                              : std::make_shared<InMemoryConversationStore>()) {
+                              : std::make_shared<InMemoryConversationStore>()),
+      m_chatProviderFactory(std::move(chatProviderFactory)),
+      m_embeddingProviderFactory(std::move(embeddingProviderFactory)),
+      m_indexHooks(std::move(indexHooks)),
+      m_settings(settings.normalized()) {
     if (!m_documentModel) {
         return;
     }
@@ -375,7 +386,9 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
     entry.snapshot.filePath = path;
     entry.snapshot.key = {};
     entry.snapshot.key.canonicalPath = path;
-    entry.snapshot.state = RagIndexState::Extracting;
+    // Identity verification comes first: a cache hit must never pay for a
+    // full Poppler extraction.
+    entry.snapshot.state = RagIndexState::CheckingCache;
     entry.snapshot.failureReason = RagIndexFailureReason::None;
     entry.snapshot.chunkCount = 0;
     entry.snapshot.error.clear();
@@ -455,8 +468,11 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
                 }
                 it->snapshot.state = result.state;
                 it->snapshot.failureReason = result.reason;
-                it->snapshot.stageSequence = 4;
+                it->snapshot.stageSequence = 5;
                 it->snapshot.chunkCount = result.chunkCount;
+                if (result.document.pageCount > 0) {
+                    it->snapshot.totalPages = result.document.pageCount;
+                }
                 it->snapshot.error = result.error;
                 publish(path);
                 if (result.state == RagIndexState::Ready) {
@@ -465,9 +481,10 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             });
 
     const QString databasePath = m_databasePath;
+    const RagIndexJobHooks indexHooks = m_indexHooks;
     const QPointer<RagDocumentCoordinator> guard(this);
     watcher->setFuture(QtConcurrent::run([guard, path, databasePath, context,
-                                          forceRebuild]() {
+                                          forceRebuild, indexHooks]() {
         auto postStage = [guard, path, context](int stageSequence,
                                                 RagIndexState state) {
             if (!guard) {
@@ -487,11 +504,107 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
 
         IndexJobResult result;
         result.context = context;
+
+        const auto identify =
+            indexHooks.identify
+                ? indexHooks.identify
+                : [](const QString& filePath, const RagJobContext& jobContext) {
+                      return PdfTextExtractor::identifyFile(filePath,
+                                                            jobContext);
+                  };
+        const PdfIdentityCheckResult identity = identify(path, context);
+        result.document = identity.document;
+        if (context.isCancelled()) {
+            result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!identity.success) {
+            result.state = RagIndexState::Failed;
+            result.reason = identity.reason;
+            result.error = identity.error;
+            return result;
+        }
+
+        RagIndexStore store;
+        if (!store.open(databasePath, &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        const QString extractorPolicy = PdfTextExtractor::policyId();
+        const QString chunkerPolicy = PdfChunker::policyId();
+        RagIndexStore::CachedDocumentInfo cached;
+        if (!store.cachedDocumentInfo(result.document.contentHash, &cached,
+                                      &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        const bool cacheUsable =
+            !forceRebuild && cached.found &&
+            cached.extractorPolicy == extractorPolicy &&
+            cached.chunkerPolicy == chunkerPolicy && cached.pageCount > 0 &&
+            cached.chunkCount > 0 && cached.ftsChunkCount > 0;
+        if (cacheUsable) {
+            // The hash was verified before the cache query; check once more so
+            // a replacement during the database work is not registered as the
+            // old content.
+            if (!fileSnapshotMatches(identity.document)) {
+                result.state = RagIndexState::Failed;
+                result.reason = RagIndexFailureReason::FileChanged;
+                result.error = QStringLiteral(
+                    "PDF file changed while the cache was being checked");
+                LOG_DEBUG("RAG: file changed during cache check for {}",
+                          path.toStdString());
+                return result;
+            }
+            // The same content may be open through several paths. Retarget the
+            // current path, dropping mappings to older content, so a replaced
+            // file cannot keep its previous version alive.
+            if (!store.retargetDocumentPath(result.document, &result.error,
+                                            &context.cancellation)) {
+                result.state = context.isCancelled() ? RagIndexState::Cancelled
+                                                     : RagIndexState::Failed;
+                if (!context.isCancelled()) {
+                    result.reason = RagIndexFailureReason::Database;
+                }
+                return result;
+            }
+            // Pages and chunk count come from the cached index; extraction and
+            // chunking never ran for this task.
+            result.document.pageCount = cached.pageCount;
+            result.chunkCount = cached.chunkCount;
+            result.state = RagIndexState::Ready;
+            LOG_DEBUG("RAG: index cache hit for {} ({} pages, {} chunks)",
+                      path.toStdString(), result.document.pageCount,
+                      result.chunkCount);
+            return result;
+        }
+
+        LOG_DEBUG("RAG: index cache miss for {}", path.toStdString());
+        // Do not keep a database connection open during the long parse.
+        store.close();
+        postStage(2, RagIndexState::Extracting);
+        const auto extract =
+            indexHooks.extract
+                ? indexHooks.extract
+                : [](const QString& filePath, const RagJobContext& jobContext,
+                     const PdfIdentityCheckResult& verified) {
+                      return PdfTextExtractor::extractFile(filePath, jobContext,
+                                                           verified);
+                  };
         const PdfTextExtractionResult extraction =
-            PdfTextExtractor::extractFile(path, context);
+            extract(path, context, identity);
         result.document = extraction.document;
         if (context.isCancelled()) {
             result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!fileSnapshotMatches(identity.document)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::FileChanged;
+            result.error =
+                QStringLiteral("PDF file changed during text extraction");
             return result;
         }
         if (!extraction.success) {
@@ -507,55 +620,7 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             return result;
         }
 
-        postStage(1, RagIndexState::CheckingCache);
-        RagIndexStore store;
-        if (!store.open(databasePath, &result.error)) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            return result;
-        }
-        QString checkError;
-        const bool exists =
-            store.containsDocument(result.document, &checkError);
-        if (!checkError.isEmpty()) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            result.error = checkError;
-            return result;
-        }
-        const QString chunkerPolicy = PdfChunker::policyId();
-        const bool policyMatches =
-            exists && store.documentMatchesChunkerPolicy(
-                          result.document, chunkerPolicy, &checkError);
-        if (!checkError.isEmpty()) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            result.error = checkError;
-            return result;
-        }
-        if (!forceRebuild && policyMatches) {
-            // The same content may be open through several paths. Register the
-            // current path so reindexing one file does not evict the shared
-            // content for another tab.
-            if (!store.registerDocumentPath(result.document, &result.error)) {
-                result.state = RagIndexState::Failed;
-                result.reason = RagIndexFailureReason::Database;
-                return result;
-            }
-            result.chunkCount =
-                store.documentChunkCount(result.document, &result.error);
-            result.state = result.chunkCount > 0 ? RagIndexState::Ready
-                                                 : RagIndexState::Failed;
-            if (result.state == RagIndexState::Failed) {
-                result.reason = RagIndexFailureReason::Database;
-                if (result.error.isEmpty()) {
-                    result.error = QStringLiteral("Index contains no chunks");
-                }
-            }
-            return result;
-        }
-
-        postStage(2, RagIndexState::Chunking);
+        postStage(3, RagIndexState::Chunking);
         const QVector<PdfChunk> chunks =
             PdfChunker::chunk(extraction.pages, result.document, context);
         if (context.isCancelled()) {
@@ -569,9 +634,28 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             return result;
         }
 
-        postStage(3, RagIndexState::Indexing);
-        if (!store.replaceDocument(result.document, chunks, chunkerPolicy,
-                                   &result.error, &context.cancellation)) {
+        postStage(4, RagIndexState::Indexing);
+        // Last checkpoint before the transaction: the file and the task must
+        // still be the ones this result was built from.
+        if (context.isCancelled()) {
+            result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!fileSnapshotMatches(identity.document)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::FileChanged;
+            result.error =
+                QStringLiteral("PDF file changed before the index was written");
+            return result;
+        }
+        if (!store.open(databasePath, &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        if (!store.replaceDocument(result.document, chunks, extractorPolicy,
+                                   chunkerPolicy, &result.error,
+                                   &context.cancellation)) {
             result.state = context.isCancelled() ? RagIndexState::Cancelled
                                                  : RagIndexState::Failed;
             if (!context.isCancelled()) {
