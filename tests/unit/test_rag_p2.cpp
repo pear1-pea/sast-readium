@@ -79,6 +79,7 @@ private slots:
     void testExpansionJoinsCrossPagePremise();
     void testExpansionTrimsSamePageOverlap();
     void testExpansionRespectsCharacterLimit();
+    void testExpansionFinalMergeRespectsCharacterLimit();
 };
 
 void TestRagP2::testVectorCacheAndHybridRetrieval() {
@@ -286,6 +287,44 @@ void TestRagP2::testExpansionRespectsCharacterLimit() {
     QVERIFY2(error.isEmpty(), qPrintable(error));
     QCOMPARE(expanded.size(), 1);
     QCOMPARE(expanded.first().text, step);
+}
+
+void TestRagP2::testExpansionFinalMergeRespectsCharacterLimit() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(dir.filePath(QStringLiteral("chain.sqlite")), &error),
+             qPrintable(error));
+    DocumentKey doc;
+    doc.canonicalPath = QStringLiteral("chain.pdf");
+    doc.contentHash = QStringLiteral("chain-hash");
+    doc.pageCount = 3;
+    const QString first = QStringLiteral("a").repeated(100);
+    const QString second = QStringLiteral("b").repeated(100);
+    const QString third = QStringLiteral("c").repeated(100);
+    QVERIFY2(store.replaceDocument(
+                 doc,
+                 {rangedChunk(doc, QStringLiteral("p0"), first, 0, 0),
+                  rangedChunk(doc, QStringLiteral("p1"), second, 1, 0),
+                  rangedChunk(doc, QStringLiteral("p2"), third, 2, 0)},
+                 &error),
+             qPrintable(error));
+    auto firstAnchor = store.evidenceByIds(doc, {QStringLiteral("p0")}, &error);
+    auto lastAnchor = store.evidenceByIds(doc, {QStringLiteral("p2")}, &error);
+    QCOMPARE(firstAnchor.size(), 1);
+    QCOMPARE(lastAnchor.size(), 1);
+    firstAnchor.first().rank = 0;
+    lastAnchor.first().rank = 1;
+    EvidenceExpansion options;
+    options.maxCharacters = 250;
+    const auto expanded = EvidenceExpander::expand(
+        {firstAnchor.first(), lastAnchor.first()}, store, doc, options, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(expanded.size(), 2);
+    for (const auto& item : expanded) {
+        QVERIFY(item.text.size() <= options.maxCharacters);
+    }
 }
 
 QTEST_MAIN(TestRagP2)

@@ -132,6 +132,33 @@ QVector<RagEvidence> EvidenceExpander::mergeRanges(
     return merged;
 }
 
+namespace {
+
+QVector<RagEvidence> mergeRangesWithBudget(const QVector<RagEvidence>& evidence,
+                                           int maxCharacters) {
+    QVector<RagEvidence> sorted = evidence;
+    sortBySource(sorted);
+    QVector<RagEvidence> merged;
+    merged.reserve(sorted.size());
+    for (const RagEvidence& item : sorted) {
+        if (!merged.isEmpty() && canMerge(merged.last(), item)) {
+            RagEvidence candidate = mergePair(merged.last(), item);
+            // The per-anchor expansion budget is a contract for every final
+            // evidence item. Do not silently exceed it by chaining adjacent
+            // expanded anchors; keep the complete blocks separate instead of
+            // truncating text.
+            if (candidate.text.size() <= maxCharacters) {
+                merged.last() = std::move(candidate);
+                continue;
+            }
+        }
+        merged.append(item);
+    }
+    return merged;
+}
+
+}  // namespace
+
 QVector<RagEvidence> EvidenceExpander::expand(
     const QVector<RagEvidence>& evidence, const RagIndexStore& store,
     const DocumentKey& document, const EvidenceExpansion& options,
@@ -172,7 +199,8 @@ QVector<RagEvidence> EvidenceExpander::expand(
         QVector<RagEvidence> merged = mergeRanges(group);
         expanded += merged;
     }
-    QVector<RagEvidence> result = mergeRanges(expanded);
+    QVector<RagEvidence> result =
+        mergeRangesWithBudget(expanded, options.maxCharacters);
     std::stable_sort(result.begin(), result.end(),
                      [](const RagEvidence& a, const RagEvidence& b) {
                          const int rankA = a.rank < 0 ? INT_MAX : a.rank;

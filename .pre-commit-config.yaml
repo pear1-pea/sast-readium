@@ -68,6 +68,17 @@ repos:
         files: \.py$
         language_version: python3
 
+  # RAG evaluation annotations: full JSON Schema + semantic checks
+  - repo: local
+    hooks:
+      - id: rag-eval-annotations
+        name: RAG eval annotations schema
+        entry: python scripts/rag_eval/validate_annotations.py --require-jsonschema
+        language: python
+        additional_dependencies: [jsonschema]
+        files: ^(tests/rag_eval/(annotations|corpus).*\.json|scripts/rag_eval/validate_annotations\.py)$
+        pass_filenames: false
+
   # For some reason, this hook is not working as expected
   # Markdown formatting and linting
   #- repo: https://github.com/igorshubovych/markdownlint-cli

@@ -41,7 +41,7 @@ HybridRetriever::HybridRetriever(QString databasePath)
 QVector<RagEvidence> HybridRetriever::retrieve(
     const DocumentKey& document, const QString& query, int limit,
     EmbeddingProvider* provider, const RagCancellationToken& cancel,
-    QString* error) const {
+    QString* error, RetrievalMode mode) const {
     if (error)
         error->clear();
     if (limit <= 0 || query.trimmed().isEmpty())
@@ -49,25 +49,30 @@ QVector<RagEvidence> HybridRetriever::retrieve(
     RagIndexStore store;
     if (!store.open(m_databasePath, error))
         return {};
-    return retrieve(store, document, query, limit, provider, cancel, error);
+    return retrieve(store, document, query, limit, provider, cancel, error,
+                    mode);
 }
 
 QVector<RagEvidence> HybridRetriever::retrieve(
     RagIndexStore& store, const DocumentKey& document, const QString& query,
     int limit, EmbeddingProvider* provider, const RagCancellationToken& cancel,
-    QString* error) const {
+    QString* error, RetrievalMode mode) const {
     if (error)
         error->clear();
     if (limit <= 0 || query.trimmed().isEmpty())
         return {};
     const int pool = qMax(10, qMin(200, limit * 4));
-    QVector<RagEvidence> lexical = store.search(document, query, pool, error);
-    if (error && !error->isEmpty())
-        return {};
-    if (cancel.isCancelled())
-        return {};
+    QVector<RagEvidence> lexical;
+    if (mode != RetrievalMode::VectorOnly) {
+        lexical = store.search(document, query, pool, error);
+        if (error && !error->isEmpty())
+            return {};
+        if (cancel.isCancelled())
+            return {};
+    }
     QVector<RagIndexStore::VectorChunk> vectors;
-    if (provider && provider->identity().isResolved()) {
+    if (mode != RetrievalMode::LexicalOnly && provider &&
+        provider->identity().isResolved()) {
         QString vectorError;
         vectors =
             store.loadVectors(document, provider->identity(), &vectorError);
@@ -139,9 +144,12 @@ QVector<RagEvidence> HybridRetriever::retrieve(
         RagEvidence item = it.value();
         const double title = coverage(item.sectionPath, terms);
         const double text = coverage(item.text, terms);
-        item.rerankScore = 0.002 * title + 0.001 * text -
-                           0.0002 * qMax(0, item.text.size() - 1200) / 1200.0;
-        item.finalScore += item.rerankScore;
+        if (mode != RetrievalMode::VectorOnly) {
+            item.rerankScore =
+                0.002 * title + 0.001 * text -
+                0.0002 * qMax(0, item.text.size() - 1200) / 1200.0;
+            item.finalScore += item.rerankScore;
+        }
         results.append(std::move(item));
     }
     std::sort(results.begin(), results.end(), [](const auto& a, const auto& b) {

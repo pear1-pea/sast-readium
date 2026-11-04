@@ -115,3 +115,8 @@ published 集合并复核身份；解析 in-flight 合并、启动清理 Aborted
 当前身份与全库 published 统计。构建通过、`ctest` 29/29 通过、`pre-commit`
 通过；独立 Ollama 的 digest 更新、endpoint 切换、停服恢复和构建中改配置实验
 通过；详见[第六批记录](ask-pdf-evaluation.md)。
+
+真实语料基线（baseline-35-v1 工作稿）：6 份公开 PDF、35 题标注（含 1 个
+unsupported 提取探针）、`rag_eval` 三模式检索与 3 轮真实回答已运行；扩展预算
+bug 已修复。引用遵循 0/35、人工评分第二遍和必要证据直送诊断仍待完成，详见
+[真实语料基线](ask-pdf-baseline.md)和[人工签收流程](ask-pdf-signoff.md)。

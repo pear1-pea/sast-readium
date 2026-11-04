@@ -255,6 +255,41 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_continuous_image_cache.cpp)
         ../app/ui/continuous/PDFContinuousImageCache.cpp)
 endif()
 
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/rag_eval/rag_eval.cpp)
+    add_executable(rag_eval rag_eval/rag_eval.cpp)
+    target_include_directories(rag_eval PRIVATE ${COMMON_INCLUDE_DIRS})
+    target_link_libraries(rag_eval PRIVATE
+        Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent Qt6::Sql
+        PkgConfig::POPPLER_QT6 spdlog::spdlog)
+    target_compile_definitions(rag_eval PRIVATE ${COMMON_DEFINITIONS})
+    target_sources(rag_eval PRIVATE
+        ../app/rag/chat/ChatProvider.h
+        ../app/rag/chat/ContextAssembler.cpp
+        ../app/rag/chat/OllamaChatProvider.cpp
+        ../app/rag/config/RagSettings.cpp
+        ../app/rag/embedding/EmbeddingIdentityResolver.cpp
+        ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+        ../app/rag/extract/PdfChunker.cpp
+        ../app/rag/extract/PdfTextExtractor.cpp
+        ../app/rag/index/RagIndexStore.cpp
+        ../app/rag/retrieve/EvidenceExpander.cpp
+        ../app/rag/retrieve/HybridRetriever.cpp
+        ../app/rag/retrieve/LexicalRetriever.cpp)
+    set_target_properties(rag_eval PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+endif()
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND AND EXISTS ${CMAKE_SOURCE_DIR}/scripts/rag_eval/validate_annotations.py)
+    add_test(NAME rag_eval_annotations_contract
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/scripts/rag_eval/validate_annotations.py
+            --corpus ${CMAKE_SOURCE_DIR}/tests/rag_eval/corpus.json
+            --annotations ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations.json
+            --schema ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations.schema.json
+            --corpus-dir ${CMAKE_SOURCE_DIR}/tests/rag_eval/corpus)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p0.cpp)
     create_unit_test(test_rag_p0
         unit/test_rag_p0.cpp)
