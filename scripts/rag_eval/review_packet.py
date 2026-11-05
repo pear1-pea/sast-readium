@@ -244,8 +244,9 @@ def question_card(
     for round_index, report in enumerate(answers, start=1):
         text = answer_text(report)
         markers, valid = validation_counts(report)
+        round_label = "第 1 轮（主评分）" if round_index == 1 else f"第 {round_index} 轮（波动）"
         head = (
-            f"<summary>第 {round_index} 轮 · {len(text)} 字 · "
+            f"<summary>{round_label} · {len(text)} 字 · "
             f"引用标记 {markers} · 合法引用 {valid}</summary>"
         )
         if not report:
@@ -556,7 +557,8 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f7f9fc;border:1px s
 <body>
 <header class="top">
 <h1>{html.escape(base.name)} · 人工复核</h1>
-<p>只读复核页：标注结论 / 要点得分 / 引用支持 / 页码。填写结果保存在浏览器
+<p>只读复核页：标注结论 / 要点得分 / 引用支持 / 页码。三轮是<strong>独立重复采样，不是逐轮修正</strong>：
+主评分看第 1 轮，第 2/3 轮只用于记录波动。填写结果保存在浏览器
 localStorage，可导出 CSV 或 JSON；CSV 列名保持英文以兼容 worksheet.csv。
 本页无网络请求，也不自动判定通过。</p>
 <div class="toolbar">
