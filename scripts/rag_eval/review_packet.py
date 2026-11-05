@@ -32,6 +32,20 @@ FIELDS = [
     "page_correct",
     "notes",
 ]
+ANSWERABILITY_ZH = {"answerable": "可回答", "unanswerable": "无答案"}
+EXTRACTION_ZH = {
+    "supported": "可提取",
+    "partial": "部分可提取",
+    "unsupported": "不可提取",
+}
+ROLE_ZH = {
+    "definition": "定义",
+    "condition": "条件",
+    "exception": "例外",
+    "step": "步骤",
+    "location": "位置",
+    "other": "其他",
+}
 
 
 def load_json(path: Path) -> Any:
@@ -136,14 +150,16 @@ def badge(text: str, kind: str) -> str:
     return f'<span class="badge {kind}">{html.escape(text)}</span>'
 
 
-def select_field(qid: str, field: str, options: list[tuple[str, str]]) -> str:
+def select_field(
+    qid: str, field: str, label: str, options: list[tuple[str, str]]
+) -> str:
     body = ['<option value="">待评</option>']
-    for value, label in options:
+    for value, option_label in options:
         body.append(
-            f'<option value="{html.escape(value)}">{html.escape(label)}</option>'
+            f'<option value="{html.escape(value)}">{html.escape(option_label)}</option>'
         )
     return (
-        f"<label>{html.escape(field)}"
+        f"<label>{html.escape(label)}"
         f'<select data-field="{field}" data-qid="{html.escape(qid)}">'
         + "".join(body)
         + "</select></label>"
@@ -172,11 +188,19 @@ def question_card(
     r1_markers, r1_valid = validation_counts(answers[0])
     recall_attr = "" if recall is None else f"{recall:.3f}"
     badges = [
-        badge(question["answerability"], "answer"),
-        badge(question["extraction_expectation"], question["extraction_expectation"]),
+        badge(
+            ANSWERABILITY_ZH.get(question["answerability"], question["answerability"]),
+            "answer",
+        ),
+        badge(
+            EXTRACTION_ZH.get(
+                question["extraction_expectation"], question["extraction_expectation"]
+            ),
+            question["extraction_expectation"],
+        ),
     ]
     if recall is not None:
-        badges.append(badge(f"recall {recall:.2f}", "recall"))
+        badges.append(badge(f"召回 {recall:.2f}", "recall"))
 
     evidence_html = []
     for item in question.get("required_evidence") or []:
@@ -190,12 +214,14 @@ def question_card(
         evidence_html.append(
             '<div class="evidence">'
             f'<div class="ev-head">{page_link} · '
-            f'<span class="role">{html.escape(item.get("role", ""))}</span></div>'
+            f'<span class="role">'
+            f'{html.escape(ROLE_ZH.get(item.get("role", ""), item.get("role", "")))}'
+            "</span></div>"
             f'<div class="quote">{html.escape(item["quote"])}</div>'
             "<details><summary>页面上下文 / 矩形</summary>"
             f'<p>{html.escape(quote_context(pages.get(page_index, ""), item["quote"]))}</p>'
-            f'<p class="meta">rects {html.escape(json.dumps(item.get("rects_pdf_points")))} '
-            f'· page {html.escape(json.dumps(item.get("page_size_pdf_points")))}</p>'
+            f'<p class="meta">矩形 {html.escape(json.dumps(item.get("rects_pdf_points")))} '
+            f'· 页面尺寸 {html.escape(json.dumps(item.get("page_size_pdf_points")))}</p>'
             "</details></div>"
         )
     if not evidence_html:
@@ -203,9 +229,9 @@ def question_card(
         pages_text = ", ".join(str(p + 1) for p in question.get("source_pages") or [])
         evidence_html.append(
             '<div class="evidence unsupported">'
-            f"<b>无文本证据（unsupported）</b>：可见页 {html.escape(pages_text)}；"
-            f"anchor 页 {int(anchor.get('pdf_page_index', -1)) + 1}，"
-            f"rects {html.escape(json.dumps(anchor.get('rects_pdf_points')))}"
+            f"<b>无文本证据（不可提取）</b>：可见页 {html.escape(pages_text)}；"
+            f"锚点页 {int(anchor.get('pdf_page_index', -1)) + 1}，"
+            f"矩形 {html.escape(json.dumps(anchor.get('rects_pdf_points')))}"
             "</div>"
         )
 
@@ -220,13 +246,13 @@ def question_card(
         markers, valid = validation_counts(report)
         head = (
             f"<summary>第 {round_index} 轮 · {len(text)} 字 · "
-            f"markers {markers} · valid {valid}</summary>"
+            f"引用标记 {markers} · 合法引用 {valid}</summary>"
         )
         if not report:
             body = "<p class='meta'>缺少报告</p>"
         elif generation(report).get("degraded"):
             body = (
-                "<p class='degraded'>degraded："
+                "<p class='degraded'>降级提示："
                 + html.escape(generation(report).get("notice") or "")
                 + "</p>"
             )
@@ -242,46 +268,51 @@ def question_card(
             select_field(
                 qid,
                 "annotation_verdict",
+                "标注结论",
                 [
-                    ("accept", "accept"),
-                    ("accept-with-minor-fix", "accept-with-minor-fix"),
-                    ("reject", "reject"),
+                    ("accept", "接受"),
+                    ("accept-with-minor-fix", "接受（小修）"),
+                    ("reject", "拒绝"),
                 ],
             ),
             select_field(
                 qid,
                 "answer_points_score",
-                [("0", "0"), ("0.5", "0.5"), ("1", "1"), ("n-a", "n-a")],
+                "要点得分",
+                [("0", "0"), ("0.5", "0.5"), ("1", "1"), ("n-a", "不适用")],
             ),
             select_field(
                 qid,
                 "refusal_correct",
-                [("yes", "yes"), ("no", "no"), ("n-a", "n-a")],
+                "拒答正确",
+                [("yes", "是"), ("no", "否"), ("n-a", "不适用")],
             ),
             select_field(
                 qid,
                 "citation_supports_claim",
+                "引用支持结论",
                 [
-                    ("yes", "yes"),
-                    ("partial", "partial"),
-                    ("no", "no"),
-                    ("none", "none"),
+                    ("yes", "是"),
+                    ("partial", "部分"),
+                    ("no", "否"),
+                    ("none", "无引用"),
                 ],
             ),
             select_field(
                 qid,
                 "page_correct",
-                [("yes", "yes"), ("no", "no"), ("n-a", "n-a")],
+                "页码正确",
+                [("yes", "是"), ("no", "否"), ("n-a", "不适用")],
             ),
         ]
     )
     controls += (
-        f'<label class="wide">unsupported_claims'
+        f'<label class="wide">无依据陈述'
         f'<input data-field="unsupported_claims" data-qid="{html.escape(qid)}" '
-        f'placeholder="none 或列出无依据句子"></label>'
-        f'<label class="wide">notes'
+        f'placeholder="none，或列出无依据句子"></label>'
+        f'<label class="wide">备注'
         f'<input data-field="notes" data-qid="{html.escape(qid)}" '
-        f'placeholder="页码/条件/三轮波动"></label>'
+        f'placeholder="页码 / 条件 / 三轮波动"></label>'
     )
 
     return f"""
@@ -349,7 +380,7 @@ SCRIPT = r"""
     const rows = collect();
     let done = 0;
     for (const qid in rows) if (rows[qid].annotation_verdict && rows[qid].answer_points_score) done++;
-    document.getElementById('progress').textContent = `${done} / ${cards.length} 完成`;
+    document.getElementById('progress').textContent = `${done} / ${cards.length} 已评`;
   }
   function csvCell(value) {
     const text = value == null ? '' : String(value);
@@ -525,10 +556,11 @@ pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:#f7f9fc;border:1px s
 <body>
 <header class="top">
 <h1>{html.escape(base.name)} · 人工复核</h1>
-<p>只读复核页：标注 / 回答评分 / 引用支持 / 页码。填写结果保存在浏览器
-localStorage，可导出 CSV（与 worksheet.csv 同列）或 JSON。本页无网络请求，也不自动判定通过。</p>
+<p>只读复核页：标注结论 / 要点得分 / 引用支持 / 页码。填写结果保存在浏览器
+localStorage，可导出 CSV 或 JSON；CSV 列名保持英文以兼容 worksheet.csv。
+本页无网络请求，也不自动判定通过。</p>
 <div class="toolbar">
-  <span id="progress" class="badge recall">0 / {len(cards)} 完成</span>
+  <span id="progress" class="badge recall">0 / {len(cards)} 已评</span>
   <label>文档 <select id="doc-filter"><option value="">全部</option>{doc_options}</select></label>
   <label><input type="checkbox" id="only-open"> 只看未评</label>
   <input id="search" placeholder="搜索题目 / 文本" size="22">
