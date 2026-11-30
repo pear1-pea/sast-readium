@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QObject>
+#include <QTimer>
 #include "../ui/viewer/ZoomTypes.h"
 
 class ZoomController : public QObject {
@@ -25,11 +26,22 @@ public:
 
 signals:
     void zoomChanged(double factor);
+    // Emitted once the user stops changing the zoom; expensive final
+    // rendering should wait for this instead of every intermediate value.
+    void zoomSettled(double factor);
     void zoomTypeChanged(ZoomType type);
+
+private slots:
+    void onDebounceTimeout();
 
 private:
     double m_factor = 1.0;
     ZoomType m_type = ZoomType::FixedValue;
+
+    // Debounce
+    QTimer* m_timer = nullptr;
+    double m_pendingFactor = 1.0;
+    bool m_isPending = false;
 
     static constexpr double MIN_ZOOM = 0.1;
     static constexpr double MAX_ZOOM = 5.0;

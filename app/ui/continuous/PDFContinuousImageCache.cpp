@@ -7,21 +7,24 @@
 #include <cmath>
 
 namespace {
-qint64 quantize(double value) {
-    if (std::isnan(value)) {
-        return 0;
-    }
-    const double scaled = value * 10000.0;
-    if (scaled >= double(std::numeric_limits<qint64>::max())) {
-        return std::numeric_limits<qint64>::max();
-    }
-    if (scaled <= double(std::numeric_limits<qint64>::min())) {
-        return std::numeric_limits<qint64>::min();
-    }
-    return std::llround(scaled);
+
+constexpr int kZoomQuantize = 10000;
+constexpr int kDprQuantize = 100;
+
+// Equality and hashing must agree on the same integer quantization.
+// Floating-point tolerances are not transitive and break hash lookup.
+int quantizedZoom(double zoom) {
+    return std::isfinite(zoom) ? qMax(1, qRound(zoom * kZoomQuantize)) : 1;
 }
 
-QSize orientedSize(const PDFContinuousRenderKey& source, const QImage& image,
+int quantizedDpr(double devicePixelRatio) {
+    return std::isfinite(devicePixelRatio)
+               ? qMax(1, qRound(devicePixelRatio * kDprQuantize))
+               : kDprQuantize;
+}
+
+QSize orientedSize(const PDFContinuousRenderKey& source,
+                   const QSize& sourceSize,
                    const PDFContinuousRenderKey& target) {
     if (source.documentToken != target.documentToken ||
         source.pageIndex != target.pageIndex) {
@@ -33,7 +36,7 @@ QSize orientedSize(const PDFContinuousRenderKey& source, const QImage& image,
     if (delta % 90 != 0) {
         return {};
     }
-    return delta % 180 == 90 ? image.size().transposed() : image.size();
+    return delta % 180 == 90 ? sourceSize.transposed() : sourceSize;
 }
 
 bool covers(const QSize& source, const QSize& target) {
@@ -50,11 +53,12 @@ bool sufficientPixels(const QSize& source, const QSize& target) {
 qint64 pixelArea(const QSize& size) {
     return qint64(size.width()) * size.height();
 }
+
 }  // namespace
 
 bool PDFContinuousCachedImage::isSufficient(
     const PDFContinuousRenderKey& target, const QSize& targetPixelSize) const {
-    const QSize size = orientedSize(key, image, target);
+    const QSize size = orientedSize(key, image.size(), target);
     return !image.isNull() && !size.isEmpty() && !targetPixelSize.isEmpty() &&
            sufficientPixels(size, targetPixelSize);
 }
@@ -63,15 +67,16 @@ bool PDFContinuousRenderKey::operator==(
     const PDFContinuousRenderKey& other) const {
     return documentToken == other.documentToken &&
            pageIndex == other.pageIndex &&
-           quantize(zoom) == quantize(other.zoom) &&
+           quantizedZoom(zoom) == quantizedZoom(other.zoom) &&
            rotation == other.rotation &&
-           quantize(devicePixelRatio) == quantize(other.devicePixelRatio);
+           quantizedDpr(devicePixelRatio) ==
+               quantizedDpr(other.devicePixelRatio);
 }
 
 size_t qHash(const PDFContinuousRenderKey& key, size_t seed) {
     return qHashMulti(seed, key.documentToken, key.pageIndex,
-                      quantize(key.zoom), key.rotation,
-                      quantize(key.devicePixelRatio));
+                      quantizedZoom(key.zoom), key.rotation,
+                      quantizedDpr(key.devicePixelRatio));
 }
 
 bool PDFContinuousPendingKey::operator==(
@@ -95,43 +100,51 @@ bool PDFContinuousImageCache::insert(const PDFContinuousRenderKey& key,
 
     QMutexLocker locker(&m_mutex);
     const qint64 cost = imageCost(image);
-    if (cost > m_maxCostBytes || cost > perPageBudget) {
+    if (cost <= 0 || cost > m_maxCostBytes || cost > perPageBudget) {
         return false;
     }
-    const auto exceedsPageBudget = [&](const PDFContinuousRenderKey& existing) {
-        return existing.documentToken == key.documentToken &&
-               existing.pageIndex == key.pageIndex &&
-               imageCost(m_images.value(existing)) > perPageBudget;
-    };
-    for (auto it = m_images.cbegin(); it != m_images.cend(); ++it) {
-        const QSize size = orientedSize(it.key(), it.value(), key);
-        if (!size.isEmpty() && covers(size, image.size()) &&
-            !exceedsPageBudget(it.key())) {
+    const QSize imageSize = image.size();
+    for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+        const QSize size = orientedSize(it.key(), it.value().image.size(), key);
+        if (!size.isEmpty() && it.value().cost <= perPageBudget &&
+            covers(size, imageSize)) {
             return false;
         }
     }
 
     // In-flight accounting covers the completed image until this transaction
     // ends.
-    QList<PDFContinuousRenderKey> victims;
+    QVector<PDFContinuousRenderKey> victims;
     qint64 remaining = m_currentCostBytes;
-    for (const auto& existing : m_lruOrder) {
-        const QSize size =
-            orientedSize(existing, m_images.value(existing), key);
-        if (existing == key || exceedsPageBudget(existing) ||
-            (isRetained(existing) && !size.isEmpty() &&
-             covers(image.size(), size))) {
-            victims.push_back(existing);
-            remaining -= imageCost(m_images.value(existing));
+    for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+        const QSize size = orientedSize(it.key(), it.value().image.size(), key);
+        const bool sameKey = it.key() == key;
+        const bool exceedsPageBudget =
+            !size.isEmpty() && it.value().cost > perPageBudget;
+        const bool coveredRetained =
+            isRetained(it.key()) && !size.isEmpty() && covers(imageSize, size);
+        if (sameKey || exceedsPageBudget || coveredRetained) {
+            victims.push_back(it.key());
+            remaining -= it.value().cost;
         }
     }
-    for (const auto& existing : m_lruOrder) {
-        if (remaining <= m_maxCostBytes - cost) {
-            break;
+    if (remaining > m_maxCostBytes - cost) {
+        QVector<QPair<quint64, PDFContinuousRenderKey>> candidates;
+        for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+            if (!isRetained(it.key()) && !victims.contains(it.key())) {
+                candidates.push_back({it.value().lastAccess, it.key()});
+            }
         }
-        if (!isRetained(existing) && !victims.contains(existing)) {
-            victims.push_back(existing);
-            remaining -= imageCost(m_images.value(existing));
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& left, const auto& right) {
+                      return left.first < right.first;
+                  });
+        for (const auto& candidate : candidates) {
+            if (remaining <= m_maxCostBytes - cost) {
+                break;
+            }
+            victims.push_back(candidate.second);
+            remaining -= m_entries.value(candidate.second).cost;
         }
     }
     if (remaining > m_maxCostBytes - cost) {
@@ -141,24 +154,22 @@ bool PDFContinuousImageCache::insert(const PDFContinuousRenderKey& key,
     for (const auto& victim : victims) {
         remove(victim);
     }
-    m_images.insert(key, image);
-    m_lruOrder.push_back(key);
+    m_entries.insert(key, Entry{image, cost, ++m_accessClock});
     m_currentCostBytes += cost;
     return true;
 }
 
 QImage PDFContinuousImageCache::get(const PDFContinuousRenderKey& key) const {
     QMutexLocker locker(&m_mutex);
-    auto it = m_images.find(key);
-    if (it == m_images.end()) {
+    auto it = m_entries.find(key);
+    if (it == m_entries.end()) {
         ++m_missCount;
         return QImage();
     }
 
     ++m_hitCount;
-    m_lruOrder.removeAll(key);
-    m_lruOrder.push_back(key);
-    return it.value();
+    it.value().lastAccess = ++m_accessClock;
+    return it.value().image;
 }
 
 PDFContinuousCachedImage PDFContinuousImageCache::findCompatible(
@@ -170,9 +181,9 @@ PDFContinuousCachedImage PDFContinuousImageCache::findCompatible(
     double bestDensity = 0;
     bool bestSufficient = false;
     if (!targetPixelSize.isEmpty()) {
-        for (const auto& sourceKey : m_lruOrder) {
-            const QImage& image = m_images.value(sourceKey);
-            const QSize size = orientedSize(sourceKey, image, targetKey);
+        for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+            const QSize size =
+                orientedSize(it.key(), it.value().image.size(), targetKey);
             if (size.isEmpty()) {
                 continue;
             }
@@ -188,7 +199,7 @@ PDFContinuousCachedImage PDFContinuousImageCache::findCompatible(
                  (density > bestDensity ||
                   (density == bestDensity && area > bestArea)));
             if (better) {
-                best = {sourceKey, image};
+                best = {it.key(), it.value().image};
                 bestArea = area;
                 bestDensity = density;
                 bestSufficient = sufficient;
@@ -199,8 +210,10 @@ PDFContinuousCachedImage PDFContinuousImageCache::findCompatible(
         ++m_missCount;
     } else {
         ++m_hitCount;
-        m_lruOrder.removeAll(best.key);
-        m_lruOrder.push_back(best.key);
+        auto it = m_entries.find(best.key);
+        if (it != m_entries.end()) {
+            it.value().lastAccess = ++m_accessClock;
+        }
     }
     return best;
 }
@@ -212,24 +225,25 @@ void PDFContinuousImageCache::setRetainedPages(std::uint64_t documentToken,
     m_retainedPages = pages;
     // Do not pin stale smaller variants beside the useful preview: a lookup
     // could select the smaller image and conceal an oversized pinned image.
-    QList<PDFContinuousRenderKey> victims;
-    for (qsizetype i = 0; i < m_lruOrder.size(); ++i) {
-        const auto& source = m_lruOrder[i];
-        if (!isRetained(source)) {
+    QVector<PDFContinuousRenderKey> victims;
+    for (auto source = m_entries.cbegin(); source != m_entries.cend();
+         ++source) {
+        if (!isRetained(source.key())) {
             continue;
         }
-        const QSize sourceSize = m_images.value(source).size();
-        for (qsizetype j = 0; j < m_lruOrder.size(); ++j) {
-            if (i == j) {
+        const QSize sourceSize = source.value().image.size();
+        for (auto other = m_entries.cbegin(); other != m_entries.cend();
+             ++other) {
+            if (other.key() == source.key()) {
                 continue;
             }
-            const auto& other = m_lruOrder[j];
-            const QSize size =
-                orientedSize(other, m_images.value(other), source);
+            const QSize size = orientedSize(
+                other.key(), other.value().image.size(), source.key());
             // Equal-density variants keep the most recently used image.
             if (!size.isEmpty() && covers(size, sourceSize) &&
-                (size != sourceSize || j > i)) {
-                victims.push_back(source);
+                (size != sourceSize ||
+                 other.value().lastAccess > source.value().lastAccess)) {
+                victims.push_back(source.key());
                 break;
             }
         }
@@ -242,13 +256,12 @@ void PDFContinuousImageCache::setRetainedPages(std::uint64_t documentToken,
 bool PDFContinuousImageCache::contains(
     const PDFContinuousRenderKey& key) const {
     QMutexLocker locker(&m_mutex);
-    return m_images.contains(key);
+    return m_entries.contains(key);
 }
 
 void PDFContinuousImageCache::clear() {
     QMutexLocker locker(&m_mutex);
-    m_images.clear();
-    m_lruOrder.clear();
+    m_entries.clear();
     m_currentCostBytes = 0;
     m_retainedDocumentToken = 0;
     m_retainedPages.clear();
@@ -293,22 +306,38 @@ bool PDFContinuousImageCache::isRetained(
 }
 
 void PDFContinuousImageCache::remove(const PDFContinuousRenderKey& key) {
-    auto it = m_images.find(key);
-    if (it == m_images.end()) {
+    auto it = m_entries.find(key);
+    if (it == m_entries.end()) {
         return;
     }
-    m_currentCostBytes -= imageCost(it.value());
-    m_images.erase(it);
-    m_lruOrder.removeAll(key);
+    m_currentCostBytes -= it.value().cost;
+    m_entries.erase(it);
 }
 
 void PDFContinuousImageCache::evictIfNeeded() {
-    while (m_currentCostBytes > m_maxCostBytes && !m_lruOrder.isEmpty()) {
-        auto victim =
-            std::find_if(m_lruOrder.cbegin(), m_lruOrder.cend(),
-                         [this](const auto& key) { return !isRetained(key); });
-        const auto key =
-            victim == m_lruOrder.cend() ? m_lruOrder.first() : *victim;
+    while (m_currentCostBytes > m_maxCostBytes && !m_entries.isEmpty()) {
+        auto victim = m_entries.cend();
+        for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+            if (isRetained(it.key())) {
+                continue;
+            }
+            if (victim == m_entries.cend() ||
+                it.value().lastAccess < victim.value().lastAccess) {
+                victim = it;
+            }
+        }
+        if (victim == m_entries.cend()) {
+            for (auto it = m_entries.cbegin(); it != m_entries.cend(); ++it) {
+                if (victim == m_entries.cend() ||
+                    it.value().lastAccess < victim.value().lastAccess) {
+                    victim = it;
+                }
+            }
+        }
+        if (victim == m_entries.cend()) {
+            return;
+        }
+        const PDFContinuousRenderKey key = victim.key();
         remove(key);
     }
 }

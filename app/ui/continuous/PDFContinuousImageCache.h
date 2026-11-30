@@ -85,14 +85,22 @@ public:
     void resetStatistics();
 
 private:
+    struct Entry {
+        QImage image;
+        qint64 cost = 0;
+        quint64 lastAccess = 0;
+    };
+
+    static qint64 imageCost(const QImage& image);
+    void remove(const PDFContinuousRenderKey& key);
     void evictIfNeeded();
     bool isRetained(const PDFContinuousRenderKey& key) const;
-    void remove(const PDFContinuousRenderKey& key);
-    static qint64 imageCost(const QImage& image);
 
     mutable QMutex m_mutex;
-    QHash<PDFContinuousRenderKey, QImage> m_images;
-    mutable QList<PDFContinuousRenderKey> m_lruOrder;
+    // Access stamps keep recency updates O(1); eviction scans only when the
+    // budget is exceeded, not on every paint.
+    mutable QHash<PDFContinuousRenderKey, Entry> m_entries;
+    mutable quint64 m_accessClock = 0;
     qint64 m_maxCostBytes;
     qint64 m_currentCostBytes = 0;
     std::uint64_t m_retainedDocumentToken = 0;

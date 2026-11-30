@@ -31,6 +31,7 @@ Index of all project documentation. The agent entry point is
 - [Thumbnail System](features/thumbnail-system.md) — Chrome-style PDF thumbnails
 - [Rendering Optimization Proposal](features/rendering-optimization-proposal.md) — scheduling, zoom previews, rotation reuse, and acceptance criteria (approved)
 - [Rendering Optimization Results](features/rendering-optimization-results.md) — implementation, verification, and benchmark data
+- [Single-page View Design](features/single-page-view-design.md) — scenarios, execution flows, data contracts, and test evidence
 
 ## Development (agent-focused)
 
