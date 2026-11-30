@@ -1,4 +1,5 @@
 #include <QApplication>
+#include <QSettings>
 #include <QSignalSpy>
 #include <QtTest/QtTest>
 #include <limits>
@@ -15,6 +16,12 @@ private slots:
     void testZoomClamping();
     void testZoomSignal();
     void testZoomType();
+    void testSameFactorTypeSignal();
+    void testRapidZoomSignals();
+    void testNonFiniteZoom_data();
+    void testNonFiniteZoom();
+    void testTypeSignalSeesUpdatedFactor();
+    void testInvalidPersistedState();
     void testFromPercentage();
     void testPersistence();
     void testNonFiniteZoomIsRejected();
@@ -93,6 +100,41 @@ void TestZoomController::testZoomType() {
     QCOMPARE(ctrl.zoomType(), ZoomType::FitHeight);
 }
 
+void TestZoomController::testSameFactorTypeSignal() {
+    ZoomController ctrl;
+    QSignalSpy factorSpy(&ctrl, &ZoomController::zoomChanged);
+    QSignalSpy typeSpy(&ctrl, &ZoomController::zoomTypeChanged);
+
+    ctrl.setZoom(1.0, ZoomType::FitPage);
+    QCOMPARE(typeSpy.count(), 1);
+    QCOMPARE(qvariant_cast<ZoomType>(typeSpy.at(0).at(0)), ZoomType::FitPage);
+    QCOMPARE(factorSpy.count(), 0);
+
+    ctrl.setZoom(1.0005, ZoomType::FitWidth);
+    QCOMPARE(typeSpy.count(), 2);
+    QCOMPARE(ctrl.currentZoom(), 1.0);
+    QCOMPARE(factorSpy.count(), 0);
+    ctrl.setZoom(1.0, ZoomType::FitWidth);
+    QCOMPARE(typeSpy.count(), 2);
+
+    ctrl.setZoom(1.0);
+    QCOMPARE(typeSpy.count(), 3);
+    QCOMPARE(ctrl.zoomType(), ZoomType::FixedValue);
+    QCOMPARE(factorSpy.count(), 0);
+}
+
+void TestZoomController::testRapidZoomSignals() {
+    ZoomController ctrl;
+    QSignalSpy spy(&ctrl, &ZoomController::zoomChanged);
+    for (int i = 1; i <= 10; ++i) {
+        const double factor = 1.0 + i * 0.02;
+        ctrl.setZoom(factor);
+        QCOMPARE(ctrl.currentZoom(), factor);
+        QCOMPARE(spy.count(), i);
+        QCOMPARE(spy.last().at(0).toDouble(), factor);
+    }
+}
+
 void TestZoomController::testFromPercentage() {
     ZoomController ctrl;
     ctrl.setFromPercentage(50);
@@ -100,6 +142,59 @@ void TestZoomController::testFromPercentage() {
 
     ctrl.setFromPercentage(200);
     QCOMPARE(ctrl.currentZoom(), 2.0);
+}
+
+void TestZoomController::testNonFiniteZoom_data() {
+    QTest::addColumn<double>("factor");
+    QTest::newRow("nan") << std::numeric_limits<double>::quiet_NaN();
+    QTest::newRow("positive-infinity")
+        << std::numeric_limits<double>::infinity();
+    QTest::newRow("negative-infinity")
+        << -std::numeric_limits<double>::infinity();
+}
+
+void TestZoomController::testNonFiniteZoom() {
+    QFETCH(double, factor);
+    ZoomController ctrl;
+    ctrl.setZoom(2.0, ZoomType::FitWidth);
+    QSignalSpy factorSpy(&ctrl, &ZoomController::zoomChanged);
+    QSignalSpy typeSpy(&ctrl, &ZoomController::zoomTypeChanged);
+
+    ctrl.setZoom(factor, ZoomType::FitPage);
+    QCOMPARE(ctrl.currentZoom(), 2.0);
+    QCOMPARE(ctrl.zoomType(), ZoomType::FitWidth);
+    QCOMPARE(factorSpy.count(), 0);
+    QCOMPARE(typeSpy.count(), 0);
+    ctrl.zoomIn();
+    QCOMPARE(ctrl.currentZoom(), 2.1);
+}
+
+void TestZoomController::testTypeSignalSeesUpdatedFactor() {
+    ZoomController ctrl;
+    double observedFactor = 0.0;
+    connect(&ctrl, &ZoomController::zoomTypeChanged, &ctrl,
+            [&ctrl, &observedFactor](ZoomType) {
+                observedFactor = ctrl.currentZoom();
+                ctrl.saveSettings();
+            });
+    ctrl.setZoom(2.5, ZoomType::FitWidth);
+    QCOMPARE(observedFactor, 2.5);
+    ZoomController restored;
+    restored.loadSettings();
+    QCOMPARE(restored.currentZoom(), 2.5);
+    QCOMPARE(restored.zoomType(), ZoomType::FitWidth);
+}
+
+void TestZoomController::testInvalidPersistedState() {
+    QSettings settings;
+    settings.setValue("PDFViewer/defaultZoom",
+                      std::numeric_limits<double>::quiet_NaN());
+    settings.setValue("PDFViewer/zoomType", 999);
+    ZoomController ctrl;
+    ctrl.loadSettings();
+    QCOMPARE(ctrl.currentZoom(), 1.0);
+    QCOMPARE(ctrl.zoomType(), ZoomType::FixedValue);
+    ctrl.saveSettings();
 }
 
 void TestZoomController::testPersistence() {

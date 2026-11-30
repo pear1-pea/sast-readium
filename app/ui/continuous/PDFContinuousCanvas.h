@@ -2,7 +2,9 @@
 
 #include <poppler/qt6/poppler-link.h>
 #include <poppler/qt6/poppler-qt6.h>
+#include <QElapsedTimer>
 #include <QPair>
+#include <QTimer>
 #include <QWidget>
 
 #include <memory>
@@ -38,6 +40,10 @@ public:
     void setImageCache(PDFContinuousImageCache* imageCache);
     void setRenderScheduler(PDFContinuousRenderScheduler* renderScheduler);
     void requestVisiblePageRenders(qreal devicePixelRatio);
+    void beginZoomInteraction();
+    void setRenderingEnabled(bool enabled);
+    bool isRenderingEnabled() const;
+    void retryFailedRenders();
     void setSearchResults(const QHash<int, QList<SearchResult>>& resultsByPage);
     void clearSearchHighlights();
     void setEvidenceHighlights(
@@ -79,10 +85,13 @@ signals:
     void annotationPlacementRequested(int pageIndex, AnnotationType type,
                                       const QRectF& normalizedRect);
     void renderApplied(int pageIndex, quint64 generation);
+    void framePainted(qint64 elapsedNanoseconds, int previewPages);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void hideEvent(QHideEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     bool event(QEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
@@ -91,6 +100,10 @@ protected:
 
 private:
     void updateVisibleRangeSignals();
+    void recordScroll(const QPointF& delta);
+    PDFContinuousRenderRequest rasterRequest(int pageIndex, qreal dpr,
+                                             qint64 budget,
+                                             double density) const;
     PDFContinuousRenderKey renderKeyForPage(int pageIndex,
                                             qreal devicePixelRatio) const;
     void loadPageLinks(int pageIndex) const;
@@ -130,6 +143,19 @@ private:
     QVector<Rag::EvidenceHighlightRequest> m_evidenceHighlights;
     QHash<int, QList<PDFAnnotation>> m_annotationsByPage;
     qreal m_lastDevicePixelRatio = 1.0;
+    QTimer m_settleTimer;
+    QTimer m_refinementTimer;
+    QTimer m_scrollTimer;
+    QElapsedTimer m_scrollClock;
+    QTimer m_requestTimer;
+    bool m_renderingEnabled = true;
+    bool m_suspended = false;
+    bool m_zooming = false;
+    bool m_refinementDue = false;
+    bool m_fastScrolling = false;
+    QPointF m_scrollDirection;
+    QSet<PDFContinuousRenderKey> m_failedRenders;
+    QHash<int, PDFContinuousRenderRequest> m_admittedRefinements;
     QPair<int, int> m_lastVisibleRange{-1, -1};
     int m_lastCurrentPage = -1;
     const Poppler::Link* m_hoveredLink = nullptr;

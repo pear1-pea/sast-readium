@@ -84,10 +84,12 @@ function(create_integration_test TEST_NAME TEST_SOURCE)
     )
     set_target_properties(${TEST_NAME} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests/integration)
-    add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
-    set_tests_properties(${TEST_NAME} PROPERTIES
-        TIMEOUT 120
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    if(NOT ARGV2 STREQUAL "NO_REGISTER")
+        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+        set_tests_properties(${TEST_NAME} PROPERTIES
+            TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
 endfunction()
 
 # ===== Unit Tests =====
@@ -378,6 +380,16 @@ endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_pdf_viewer.cpp)
     create_integration_test(test_pdf_viewer
         integration/test_pdf_viewer.cpp)
+endif()
+
+option(BUILD_RENDERING_BENCHMARKS "Build the optional rendering benchmark" OFF)
+option(READIUM_BENCHMARK_OPTIMIZED "Measure the optimized rendering APIs" ON)
+if(BUILD_RENDERING_BENCHMARKS)
+    create_integration_test(rendering_benchmark
+        benchmarks/rendering_benchmark.cpp NO_REGISTER)
+    if(READIUM_BENCHMARK_OPTIMIZED)
+        target_compile_definitions(rendering_benchmark PRIVATE READIUM_RENDER_OPTIMIZED)
+    endif()
 endif()
 
 # ===== Smoke Test =====
