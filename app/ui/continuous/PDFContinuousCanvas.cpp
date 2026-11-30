@@ -1,19 +1,23 @@
 #include "PDFContinuousCanvas.h"
 
+#include "PDFContinuousRenderPolicy.h"
 #include "PDFContinuousRenderScheduler.h"
 #include "managers/StyleManager.h"
 
 #include <QApplication>
 #include <QClipboard>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QtGlobal>
 
 #include <algorithm>
+#include <cmath>
 
 #include "utils/LoggingMacros.h"
 
@@ -33,10 +37,42 @@ PDFContinuousCanvas::PDFContinuousCanvas(QWidget* parent) : QWidget(parent) {
     setFocusPolicy(Qt::StrongFocus);
     setAutoFillBackground(false);
     m_lastDevicePixelRatio = devicePixelRatioF();
+    m_settleTimer.setSingleShot(true);
+    m_settleTimer.setInterval(PDFContinuousRenderPolicy::settleDelayMs);
+    m_refinementTimer.setInterval(
+        PDFContinuousRenderPolicy::refinementIntervalMs);
+    m_scrollTimer.setSingleShot(true);
+    m_scrollTimer.setInterval(PDFContinuousRenderPolicy::settleDelayMs);
+    m_requestTimer.setSingleShot(true);
+    m_requestTimer.setInterval(0);
+    connect(&m_requestTimer, &QTimer::timeout, this,
+            [this]() { requestVisiblePageRenders(devicePixelRatioF()); });
+    connect(&m_settleTimer, &QTimer::timeout, this, [this]() {
+        m_zooming = false;
+        m_refinementDue = false;
+        m_admittedRefinements.clear();
+        m_refinementTimer.stop();
+        requestVisiblePageRenders(devicePixelRatioF());
+        update();
+    });
+    connect(&m_refinementTimer, &QTimer::timeout, this, [this]() {
+        m_admittedRefinements.clear();
+        m_refinementDue = true;
+        requestVisiblePageRenders(devicePixelRatioF());
+    });
+    connect(&m_scrollTimer, &QTimer::timeout, this, [this]() {
+        m_fastScrolling = false;
+        requestVisiblePageRenders(devicePixelRatioF());
+    });
 }
 
 void PDFContinuousCanvas::setBlueprint(
     std::shared_ptr<const PDFContinuousBlueprint> blueprint) {
+    if (m_blueprint && blueprint &&
+        !qFuzzyCompare(m_blueprint->layoutOptions().zoom,
+                       blueprint->layoutOptions().zoom)) {
+        beginZoomInteraction();
+    }
     m_blueprint = std::move(blueprint);
     if (!m_blueprint) {
         m_contentOffsetX = 0.0;
@@ -73,6 +109,7 @@ void PDFContinuousCanvas::setContentOffsetX(qreal offsetX) {
         return;
     }
 
+    recordScroll(QPointF(offsetX - m_contentOffsetX, 0));
     m_contentOffsetX = offsetX;
     m_coordinateMapper.setContentOffset(
         QPointF(m_contentOffsetX, m_contentOffsetY));
@@ -88,6 +125,7 @@ void PDFContinuousCanvas::setContentOffsetY(qreal offsetY) {
         return;
     }
 
+    recordScroll(QPointF(0, offsetY - m_contentOffsetY));
     m_contentOffsetY = offsetY;
     m_coordinateMapper.setContentOffset(
         QPointF(m_contentOffsetX, m_contentOffsetY));
@@ -101,6 +139,14 @@ qreal PDFContinuousCanvas::contentOffsetY() const { return m_contentOffsetY; }
 void PDFContinuousCanvas::setDocument(
     std::shared_ptr<Poppler::Document> document) {
     m_document = std::move(document);
+    m_failedRenders.clear();
+    m_admittedRefinements.clear();
+    m_settleTimer.stop();
+    m_refinementTimer.stop();
+    m_scrollTimer.stop();
+    m_zooming = false;
+    m_fastScrolling = false;
+    m_scrollClock.invalidate();
     m_pageLinks.clear();
     m_pageText.clear();
     if (!m_document) {
@@ -130,112 +176,282 @@ void PDFContinuousCanvas::setRenderScheduler(
         return;
     }
 
-    requestVisiblePageRenders(devicePixelRatioF());
     connect(
         m_renderScheduler, &PDFContinuousRenderScheduler::pageRendered, this,
         [this](const PDFContinuousRenderResult& result) {
+            if (!m_renderingEnabled || m_suspended || !m_renderScheduler ||
+                !m_imageCache || !m_blueprint ||
+                result.request.key.documentToken !=
+                    m_renderScheduler->documentToken()) {
+                return;
+            }
             if (!result.success) {
+                m_failedRenders.insert(result.request.key);
                 LOG_WARNING(
-                    "[continuous-canvas] drop result reason=render_failed "
-                    "page={} generation={} error={}",
-                    result.request.key.pageIndex, result.request.generation,
-                    result.error.toStdString());
-                return;
-            }
-            if (!m_imageCache) {
-                LOG_WARNING(
-                    "[continuous-canvas] drop result reason=no_cache page={} "
-                    "generation={}",
-                    result.request.key.pageIndex, result.request.generation);
-                return;
-            }
-            if (!m_blueprint) {
-                LOG_DEBUG(
-                    "[continuous-canvas] drop result reason=no_blueprint "
-                    "page={} generation={}",
-                    result.request.key.pageIndex, result.request.generation);
-                return;
-            }
-            if (!m_renderScheduler ||
-                result.request.generation !=
-                    m_renderScheduler->currentGeneration()) {
-                LOG_DEBUG(
-                    "[continuous-canvas] drop result reason=stale_generation "
-                    "page={} generation={}",
-                    result.request.key.pageIndex, result.request.generation);
-                return;
-            }
-            m_imageCache->insert(result.request.key, result.image);
-            LOG_DEBUG(
-                "[continuous-canvas] cache inserted page={} generation={} "
-                "cache_cost={} bytes",
-                result.request.key.pageIndex, result.request.generation,
-                m_imageCache->currentCostBytes());
-            emit renderApplied(result.request.key.pageIndex,
-                               static_cast<quint64>(result.request.generation));
-            const PDFPageGeometry* geometry =
-                m_blueprint->pageGeometry(result.request.key.pageIndex);
-            if (!geometry) {
-                LOG_DEBUG(
-                    "[continuous-canvas] no geometry for rendered page={} "
-                    "generation={}",
-                    result.request.key.pageIndex, result.request.generation);
+                    "[continuous-canvas] render failed page={} error={}",
+                    result.request.key.pageIndex, result.error.toStdString());
                 update();
+                m_admittedRefinements.remove(result.request.key.pageIndex);
+                m_requestTimer.start();
                 return;
             }
-            const QRect viewportRect =
-                QRectF(documentToViewport(geometry->contentRect.topLeft()),
-                       geometry->contentRect.size())
-                    .toAlignedRect()
-                    .adjusted(-8, -8, 8, 8);
-            update(viewportRect);
+            const auto range = visiblePageRange();
+            int visibleCount = 0;
+            for (int page = range.first; page >= 0 && page <= range.second;
+                 ++page) {
+                visibleCount += m_blueprint->pageContentRect(page).intersects(
+                    viewportRectInDocument());
+            }
+            const qint64 budget =
+                m_imageCache->maxCostBytes() / std::max(1, visibleCount);
+            if (m_imageCache->insert(
+                    result.request.key, result.image,
+                    std::min(budget, result.request.maxImageBytes))) {
+                emit renderApplied(result.request.key.pageIndex,
+                                   quint64(result.request.generation));
+                const auto* geometry =
+                    m_blueprint->pageGeometry(result.request.key.pageIndex);
+                if (geometry) {
+                    update(QRectF(documentToViewport(
+                                      geometry->contentRect.topLeft()),
+                                  geometry->contentRect.size())
+                               .toAlignedRect()
+                               .adjusted(-8, -8, 8, 8));
+                }
+            }
+            // The scheduler defers dispatch during completion signals. Prune
+            // targets satisfied by this image before it admits the next task.
+            const auto admitted =
+                m_admittedRefinements.constFind(result.request.key.pageIndex);
+            if (admitted != m_admittedRefinements.cend() &&
+                PDFContinuousCachedImage{result.request.key, result.image}
+                    .isSufficient(admitted->key, admitted->targetPixelSize)) {
+                m_admittedRefinements.remove(result.request.key.pageIndex);
+            }
+            if (result.request.visible) {
+                requestVisiblePageRenders(devicePixelRatioF());
+            }
         });
+    requestVisiblePageRenders(devicePixelRatioF());
 }
 
-void PDFContinuousCanvas::requestVisiblePageRenders(qreal devicePixelRatio) {
-    if (!m_blueprint || !m_renderScheduler || !m_imageCache) {
-        LOG_DEBUG(
-            "[continuous-canvas] skip render request missing blueprint={} "
-            "scheduler={} cache={}",
-            m_blueprint != nullptr, m_renderScheduler != nullptr,
-            m_imageCache != nullptr);
+void PDFContinuousCanvas::beginZoomInteraction() {
+    if (!m_renderingEnabled || m_suspended) {
         return;
     }
+    m_zooming = true;
+    m_settleTimer.start();
+    if (!m_refinementTimer.isActive()) {
+        m_refinementTimer.start();
+    }
+}
 
-    const auto range = visiblePageRange(height());
-    if (range.first < 0 || range.second < 0) {
-        LOG_DEBUG(
-            "[continuous-canvas] skip render request no visible pages "
-            "height={} offset={:.1f}",
-            height(), m_contentOffsetY);
+void PDFContinuousCanvas::setRenderingEnabled(bool enabled) {
+    if (m_renderingEnabled == enabled) {
         return;
     }
+    m_renderingEnabled = enabled;
+    if (!enabled) {
+        m_settleTimer.stop();
+        m_refinementTimer.stop();
+        m_scrollTimer.stop();
+        m_requestTimer.stop();
+        m_zooming = false;
+        m_admittedRefinements.clear();
+        m_fastScrolling = false;
+        m_scrollClock.invalidate();
+        if (m_renderScheduler) {
+            m_renderScheduler->clearPendingRequests();
+        }
+        if (m_imageCache) {
+            m_imageCache->setRetainedPages(0, {});
+        }
+    } else {
+        requestVisiblePageRenders(devicePixelRatioF());
+    }
+}
 
+bool PDFContinuousCanvas::isRenderingEnabled() const {
+    return m_renderingEnabled;
+}
+
+void PDFContinuousCanvas::retryFailedRenders() {
+    m_failedRenders.clear();
+    if (m_renderScheduler) {
+        m_renderScheduler->retryFailedRequests();
+    }
+    requestVisiblePageRenders(devicePixelRatioF());
+}
+
+void PDFContinuousCanvas::recordScroll(const QPointF& delta) {
+    if (m_zooming || !m_renderingEnabled) {
+        return;
+    }
+    if (m_scrollClock.isValid()) {
+        const double seconds =
+            std::max(0.001, m_scrollClock.nsecsElapsed() / 1e9);
+        const double velocity =
+            std::hypot(delta.x(), delta.y()) / std::max(1, height()) / seconds;
+        if (velocity >= PDFContinuousRenderPolicy::fastScrollEnter) {
+            m_fastScrolling = true;
+        }
+        if (velocity >= PDFContinuousRenderPolicy::fastScrollExit) {
+            m_scrollTimer.start();
+        }
+    }
+    m_scrollClock.start();
+    m_scrollDirection = delta;
+    if (m_fastScrolling && !m_scrollTimer.isActive()) {
+        m_scrollTimer.start();
+    }
+}
+
+PDFContinuousRenderRequest PDFContinuousCanvas::rasterRequest(
+    int pageIndex, qreal dpr, qint64 budget, double density) const {
+    PDFContinuousRenderRequest request;
+    const auto* geometry = m_blueprint->pageGeometry(pageIndex);
+    request.key = renderKeyForPage(pageIndex, dpr);
+    request.key.rotation = 0;
+    const QSizeF wanted = geometry->originalSize * density;
+    request.targetPixelSize =
+        PDFContinuousRenderPolicy::boundedSize(wanted, budget);
+    if (!request.targetPixelSize.isEmpty()) {
+        request.key.zoom = std::min(request.targetPixelSize.width() /
+                                        geometry->originalSize.width(),
+                                    request.targetPixelSize.height() /
+                                        geometry->originalSize.height()) /
+                           dpr;
+    }
+    request.budgetLimited =
+        request.targetPixelSize.width() + 1 < wanted.width() ||
+        request.targetPixelSize.height() + 1 < wanted.height();
+    request.maxImageBytes = budget;
+    request.generation = m_renderScheduler->currentGeneration();
+    return request;
+}
+
+void PDFContinuousCanvas::requestVisiblePageRenders(qreal dpr) {
+    if (!m_renderingEnabled || m_suspended || !m_blueprint ||
+        !m_renderScheduler || !m_imageCache || !std::isfinite(dpr) ||
+        dpr <= 0) {
+        return;
+    }
+    const QRectF viewport = viewportRectInDocument();
+    const auto range = visiblePageRange();
+    const bool prefetch = !m_zooming && !m_fastScrolling;
+    const QRectF candidateRect = viewport.adjusted(0, prefetch ? -height() : 0,
+                                                   0, prefetch ? height() : 0);
+    const auto candidates = visiblePageRange(prefetch ? height() : 0);
+    QSet<int> visible;
+    if (range.first >= 0) {
+        for (int page = range.first; page <= range.second; ++page) {
+            if (m_blueprint->pageContentRect(page).intersects(viewport)) {
+                visible.insert(page);
+            }
+        }
+    }
+    m_imageCache->setRetainedPages(m_renderScheduler->documentToken(), visible);
+    const qint64 pageBudget = std::min(
+        PDFContinuousRenderPolicy::singleImageBytes,
+        m_imageCache->maxCostBytes() / std::max(1, int(visible.size())));
+    const double density = m_blueprint->layoutOptions().zoom * dpr;
+    qint64 reservedVisible = 0;
+    for (int page : visible) {
+        const auto target = rasterRequest(page, dpr, pageBudget, density);
+        const auto cached =
+            m_imageCache->findCompatible(target.key, target.targetPixelSize);
+        reservedVisible += std::max(
+            PDFContinuousRenderPolicy::imageBytes(target.targetPixelSize),
+            cached.image.isNull() ? qint64(0) : cached.image.sizeInBytes());
+    }
+    const int preloadCount = std::max(
+        1, candidates.second - candidates.first + 1 - int(visible.size()));
+    const qint64 preloadBudget = std::min(
+        pageBudget,
+        std::max(qint64(0), m_imageCache->maxCostBytes() - reservedVisible) /
+            preloadCount);
     QVector<PDFContinuousRenderRequest> requests;
-    const std::uint64_t generation = m_renderScheduler->currentGeneration();
-    for (int i = range.first; i <= range.second; ++i) {
-        const PDFPageGeometry* geometry = m_blueprint->pageGeometry(i);
-        if (!geometry) {
+    QSet<int> oversizedPages;
+    QSet<int> retained = visible;
+    for (auto it = m_admittedRefinements.begin();
+         it != m_admittedRefinements.end();) {
+        if (!visible.contains(it.key())) {
+            it = m_admittedRefinements.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (int page = candidates.first; page >= 0 && page <= candidates.second;
+         ++page) {
+        const auto* geometry = m_blueprint->pageGeometry(page);
+        if (!geometry || !geometry->contentRect.intersects(candidateRect)) {
             continue;
         }
-
-        PDFContinuousRenderRequest request;
-        request.key = renderKeyForPage(i, devicePixelRatio);
-        const QSizeF targetSize = geometry->contentRect.size();
-        request.targetPixelSize =
-            QSize(qCeil(targetSize.width() * devicePixelRatio),
-                  qCeil(targetSize.height() * devicePixelRatio));
-        request.generation = generation;
-        request.priority = qAbs(i - (range.first + range.second) / 2);
-        if (!m_imageCache->contains(request.key)) {
-            requests.push_back(request);
+        const bool onScreen = visible.contains(page);
+        if (!onScreen && !prefetch) {
+            continue;
         }
+        const qint64 budget = onScreen ? pageBudget : preloadBudget;
+        if (budget < 36) {
+            continue;
+        }
+        auto request = rasterRequest(page, dpr, budget, density);
+        auto cached =
+            m_imageCache->findCompatible(request.key, request.targetPixelSize);
+        const bool oversized = onScreen && !cached.image.isNull() &&
+                               cached.image.sizeInBytes() > pageBudget;
+        if (m_failedRenders.contains(request.key)) {
+            if (oversized) {
+                retained.remove(page);
+            }
+            continue;
+        }
+        if (oversized) {
+            oversizedPages.insert(page);
+        }
+        if (cached.isSufficient(request.key, request.targetPixelSize) &&
+            !oversized) {
+            continue;
+        }
+        if (m_zooming && !oversized && m_refinementDue) {
+            m_admittedRefinements.insert(page, request);
+        }
+        if (m_zooming && !oversized && m_admittedRefinements.contains(page)) {
+            request = m_admittedRefinements.value(page);
+        } else if (m_zooming && !oversized) {
+            if (!cached.image.isNull()) {
+                continue;
+            }
+            request =
+                rasterRequest(page, dpr, pageBudget, std::min(density, 1.0));
+        }
+        request.visible = onScreen;
+        const QPointF distance =
+            geometry->contentRect.center() - viewport.center();
+        const double magnitude = std::hypot(distance.x(), distance.y());
+        const int band = oversized ? 0 : cached.image.isNull() ? 1 : 2;
+        const bool forward =
+            QPointF::dotProduct(distance, m_scrollDirection) >= 0;
+        request.priority = (onScreen  ? band
+                            : forward ? 3
+                                      : 4) *
+                               1000000 +
+                           int(std::min(999999.0, magnitude));
+        requests.push_back(request);
     }
-    LOG_DEBUG(
-        "[continuous-canvas] request visible renders first={} last={} "
-        "submitted={} generation={}",
-        range.first, range.second, requests.size(), generation);
-    m_renderScheduler->requestPages(requests);
+    if (!oversizedPages.isEmpty()) {
+        // Free each visible page's fair share before admitting missing pages.
+        requests.erase(std::remove_if(requests.begin(), requests.end(),
+                                      [&oversizedPages](const auto& request) {
+                                          return !oversizedPages.contains(
+                                              request.key.pageIndex);
+                                      }),
+                       requests.end());
+    }
+    m_imageCache->setRetainedPages(m_renderScheduler->documentToken(),
+                                   retained);
+    m_refinementDue = false;
+    m_renderScheduler->requestPages(requests, visible);
 }
 
 void PDFContinuousCanvas::setSearchResults(
@@ -359,7 +575,9 @@ QPair<int, int> PDFContinuousCanvas::visiblePageRange(
                 first = i;
             }
             last = i;
-        } else if (first >= 0) {
+        } else if (m_blueprint->layoutOptions().layoutType ==
+                       PDFLayoutType::Single &&
+                   geometry->contentRect.top() > visibleRect.bottom()) {
             break;
         }
     }
@@ -424,38 +642,24 @@ const Poppler::Link* PDFContinuousCanvas::linkAtViewportPoint(
 void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
     QPainter painter(this);
     painter.fillRect(event->rect(), canvasBackgroundColor());
-    static int s_paintEventLogBudget = 12;
-    if (s_paintEventLogBudget > 0) {
-        LOG_DEBUG(
-            "[continuous-canvas] paint event rect=({}, {}, {}, {}) "
-            "widget={}x{} "
-            "offset={:.1f} has_blueprint={}",
-            event->rect().x(), event->rect().y(), event->rect().width(),
-            event->rect().height(), width(), height(), m_contentOffsetY,
-            m_blueprint != nullptr);
-        --s_paintEventLogBudget;
-    }
-
     if (!m_blueprint || m_blueprint->isEmpty()) {
         return;
     }
 
     const auto range = visiblePageRange();
-    static int s_paintRangeLogBudget = 12;
-    if (s_paintRangeLogBudget > 0) {
-        LOG_DEBUG("[continuous-canvas] paint range first={} last={}",
-                  range.first, range.second);
-        --s_paintRangeLogBudget;
-    }
     if (range.first < 0 || range.second < 0) {
         return;
     }
 
     painter.setRenderHint(QPainter::Antialiasing, true);
-    static int s_paintLogBudget = 8;
+    int previewPages = 0;
+    QElapsedTimer paintTimer;
+    paintTimer.start();
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    const QRectF documentViewport = viewportRectInDocument();
     for (int i = range.first; i <= range.second; ++i) {
         const PDFPageGeometry* geometry = m_blueprint->pageGeometry(i);
-        if (!geometry) {
+        if (!geometry || !geometry->contentRect.intersects(documentViewport)) {
             continue;
         }
 
@@ -468,38 +672,39 @@ void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
         if (m_imageCache) {
             const PDFContinuousRenderKey key =
                 renderKeyForPage(i, devicePixelRatioF());
-            const QImage image = m_imageCache->get(key);
-            if (!image.isNull()) {
-                if (s_paintLogBudget > 0) {
-                    const QColor sample = image.pixelColor(
-                        qBound(0, image.width() / 2, image.width() - 1),
-                        qBound(0, image.height() / 2, image.height() - 1));
-                    LOG_DEBUG(
-                        "[continuous-canvas] paint page={} rect=({}, {}, {}, "
-                        "{}) "
-                        "image={}x{} dpr={:.2f} sample=({}, {}, {}, {})",
-                        i, viewportRect.x(), viewportRect.y(),
-                        viewportRect.width(), viewportRect.height(),
-                        image.width(), image.height(), image.devicePixelRatio(),
-                        sample.red(), sample.green(), sample.blue(),
-                        sample.alpha());
-                    --s_paintLogBudget;
+            const QSize target(
+                qCeil(viewportRect.width() * devicePixelRatioF()),
+                qCeil(viewportRect.height() * devicePixelRatioF()));
+            const auto cached = m_imageCache->findCompatible(key, target);
+            if (!cached.image.isNull()) {
+                previewPages += !cached.isSufficient(key, target);
+                const int rotation =
+                    ((key.rotation - cached.key.rotation) % 360 + 360) % 360;
+                QSizeF sourceRect = viewportRect.size();
+                if (rotation % 180 != 0) {
+                    sourceRect.transpose();
                 }
-                painter.drawImage(viewportRect, image);
+                painter.save();
+                painter.translate(viewportRect.center());
+                painter.rotate(rotation);
+                painter.drawImage(
+                    QRectF(-sourceRect.width() / 2, -sourceRect.height() / 2,
+                           sourceRect.width(), sourceRect.height()),
+                    cached.image);
+                painter.restore();
             } else {
-                if (s_paintLogBudget > 0) {
-                    LOG_DEBUG(
-                        "[continuous-canvas] paint cache miss page={} "
-                        "rect=({}, {}, {}, {}) "
-                        "dpr={:.2f}",
-                        i, viewportRect.x(), viewportRect.y(),
-                        viewportRect.width(), viewportRect.height(),
-                        key.devicePixelRatio);
-                    --s_paintLogBudget;
-                }
+                const bool failed = std::any_of(
+                    m_failedRenders.cbegin(), m_failedRenders.cend(),
+                    [&key](const auto& failedKey) {
+                        return failedKey.documentToken == key.documentToken &&
+                               failedKey.pageIndex == key.pageIndex;
+                    });
                 painter.setPen(STYLE.textSecondaryColor());
-                painter.drawText(viewportRect, Qt::AlignCenter,
-                                 QStringLiteral("Loading page %1").arg(i + 1));
+                painter.drawText(
+                    viewportRect, Qt::AlignCenter,
+                    failed
+                        ? QStringLiteral("Failed to render page %1").arg(i + 1)
+                        : QStringLiteral("Loading page %1").arg(i + 1));
             }
         } else {
             painter.setPen(STYLE.textSecondaryColor());
@@ -513,11 +718,26 @@ void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
         painter.setPen(QPen(STYLE.borderColor(), 1.0));
         painter.drawRect(viewportRect);
     }
+    emit framePainted(paintTimer.nsecsElapsed(), previewPages);
 }
 
 void PDFContinuousCanvas::resizeEvent(QResizeEvent* event) {
     QWidget::resizeEvent(event);
     updateVisibleRangeSignals();
+    requestVisiblePageRenders(devicePixelRatioF());
+}
+
+void PDFContinuousCanvas::hideEvent(QHideEvent* event) {
+    const bool enabled = m_renderingEnabled;
+    setRenderingEnabled(false);
+    m_renderingEnabled = enabled;
+    m_suspended = true;
+    QWidget::hideEvent(event);
+}
+
+void PDFContinuousCanvas::showEvent(QShowEvent* event) {
+    m_suspended = false;
+    QWidget::showEvent(event);
     requestVisiblePageRenders(devicePixelRatioF());
 }
 
@@ -822,12 +1042,14 @@ QPointF PDFContinuousCanvas::linkPointForHit(const PDFPageHit& hit) const {
         return QPointF();
     }
     const PDFPageGeometry* geometry = m_blueprint->pageGeometry(hit.pageIndex);
-    if (!geometry || geometry->contentRect.isEmpty()) {
+    if (!geometry || geometry->originalSize.isEmpty()) {
         return QPointF();
     }
 
-    const qreal x = hit.pagePoint.x() / geometry->contentRect.width();
-    const qreal y = hit.pagePoint.y() / geometry->contentRect.height();
+    const QPointF original =
+        m_coordinateMapper.pageToOriginalTopLeft(hit.pageIndex, hit.pagePoint);
+    const qreal x = original.x() / geometry->originalSize.width();
+    const qreal y = original.y() / geometry->originalSize.height();
     return QPointF(std::clamp(x, qreal(0.0), qreal(1.0)),
                    std::clamp(y, qreal(0.0), qreal(1.0)));
 }
