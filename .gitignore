@@ -60,6 +60,7 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 *.cmake
+!/tools/rag_eval_runner/BuildRevision.cmake
 !CMakeLists.txt
 CMakeLists.txt.user*
 CTestTestfile.cmake

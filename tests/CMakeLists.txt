@@ -322,6 +322,18 @@ target_sources(test_rag_evidence_baseline PRIVATE
     ../app/rag/chat/ContextAssembler.cpp)
 target_link_libraries(test_rag_evidence_baseline PRIVATE Qt6::Sql)
 
+create_unit_test(test_rag_trace unit/test_rag_trace.cpp)
+target_sources(test_rag_trace PRIVATE
+    ../app/rag/chat/ContextAssembler.cpp
+    ../app/rag/eval/RunTrace.cpp)
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_rag_eval_round_trip
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/test_rag_eval_round_trip.py"
+            "$<TARGET_FILE:rag_eval_runner>")
+endif()
+
 create_unit_test(test_ollama_embedding unit/test_ollama_embedding.cpp)
 target_sources(test_ollama_embedding PRIVATE
     ../app/rag/embedding/OllamaEmbeddingProvider.cpp)
