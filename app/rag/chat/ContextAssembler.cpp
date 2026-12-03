@@ -33,14 +33,14 @@ QString pageHeader(const RagEvidence& item) {
     return QStringLiteral("\n[page=%1]").arg(item.pageStart + 1);
 }
 
-QString evidenceBlock(const RagEvidence& item) {
+qint64 utf8Size(const QString& text) { return text.toUtf8().size(); }
+}  // namespace
+
+QString ContextAssembler::evidenceBlock(const RagEvidence& item) {
     return QStringLiteral("\n[chunk_id=%1]").arg(item.chunkId) +
            pageHeader(item) + QLatin1Char('\n') + item.text +
            QStringLiteral("\n[/chunk]\n");
 }
-
-qint64 utf8Size(const QString& text) { return text.toUtf8().size(); }
-}  // namespace
 
 ChatRequest ContextAssembler::assemble(const QString& question,
                                        const QVector<RagEvidence>& evidence,
@@ -210,6 +210,13 @@ QString pageLabel(const RagEvidence& evidence) {
     return QStringLiteral("第 %1 页").arg(evidence.pageStart + 1);
 }
 
+QRegularExpression CitationValidator::citationPattern() {
+    // Accept both the prompt's `[[cite:id]]` and the `[cite:id]` form some
+    // models produce; an unknown id is dropped instead of leaked as text.
+    return QRegularExpression(
+        QStringLiteral("\\[{1,2}cite:([^\\]\\r\\n]+)\\]{1,2}"));
+}
+
 RagAnswer CitationValidator::validate(const QString& answer,
                                       const QVector<RagEvidence>& sentEvidence,
                                       const QString& documentHash) {
@@ -220,10 +227,7 @@ RagAnswer CitationValidator::validate(const QString& answer,
     }
     RagAnswer result;
     QHash<QString, int> numbers;
-    // Accept both the prompt's `[[cite:id]]` and the `[cite:id]` form some
-    // models produce; an unknown id is dropped instead of leaked as text.
-    const QRegularExpression pattern(
-        QStringLiteral("\\[{1,2}cite:([^\\]\\r\\n]+)\\]{1,2}"));
+    const QRegularExpression pattern = citationPattern();
     auto iterator = pattern.globalMatch(answer);
     int offset = 0;
     while (iterator.hasNext()) {
