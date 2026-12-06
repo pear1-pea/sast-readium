@@ -303,8 +303,11 @@ Rag::Eval::GenerationTrace generateAnswer(const Options& options,
 }
 
 QString newRunId() {
-    return QDateTime::currentDateTimeUtc().toString(Qt::ISODate) + "_" +
-           QUuid::createUuid().toString(QUuid::WithoutBraces).left(6);
+    // The run id also names a directory, so it cannot contain characters that
+    // Windows rejects in paths (ISO 8601 uses colons in the time part).
+    return QDateTime::currentDateTimeUtc().toString(
+               QStringLiteral("yyyy-MM-ddTHH-mm-ssZ")) +
+           "_" + QUuid::createUuid().toString(QUuid::WithoutBraces).left(6);
 }
 
 DocState& loadDocument(DocState* state, const Case& item,
