@@ -13,9 +13,13 @@ file(GLOB_RECURSE APP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/*.h"
 )
 
+# Offline evaluation helpers ship with the runner, not the desktop app.
+list(FILTER APP_SOURCES EXCLUDE REGEX "/rag/eval/")
+
 file(GLOB_RECURSE APP_CPP_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp"
 )
+list(FILTER APP_CPP_SOURCES EXCLUDE REGEX "/rag/eval/")
 
 file(GLOB UIs "${CMAKE_CURRENT_SOURCE_DIR}/*.ui")
 

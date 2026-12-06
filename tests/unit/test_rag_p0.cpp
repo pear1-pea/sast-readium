@@ -1,4 +1,6 @@
 #include <QFile>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QtTest/QtTest>
@@ -7,6 +9,7 @@
 #include "rag/extract/PdfChunker.h"
 #include "rag/extract/PdfTextExtractor.h"
 #include "rag/index/RagIndexStore.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -101,6 +104,9 @@ class TestRagP0 : public QObject {
 
 private slots:
     void testPdfTextExtraction();
+    void testIdentityCheckDoesNotExtract();
+    void testIdentityCheckCancellation();
+    void testIdentityRejectsDifferentPath();
     void testExtractionCancellation();
     void testChunkingPreservesLocations();
     void testChunkerCoversTextAtEveryConfiguration();
@@ -112,6 +118,8 @@ private slots:
     void testBm25ScoresAreMonotonic();
     void testExtractionFailurePreservesFileIdentity();
     void documentStatsAndPathRemoval();
+    void extractionCoverageSurvivesCacheAndRollback();
+    void coverageMigrationKeepsPublishedVectors();
 };
 
 void TestRagP0::testPdfTextExtraction() {
@@ -134,6 +142,91 @@ void TestRagP0::testPdfTextExtraction() {
                                                     Qt::CaseInsensitive));
     QVERIFY(!result.pages.first().textBoxes.isEmpty());
     QVERIFY(result.pages.first().textBoxes.first().charLength > 0);
+}
+
+void TestRagP0::testIdentityCheckDoesNotExtract() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = writeTestPdf(directory);
+    QVERIFY(!path.isEmpty());
+
+    RagJobContext context;
+    context.jobId = QStringLiteral("identity-test");
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(path, context);
+
+    QVERIFY2(identity.success, qPrintable(identity.error));
+    QVERIFY(identity.document.hasContentHash());
+    QCOMPARE(identity.document.pageCount, 0);
+    QVERIFY(identity.document.fileSize > 0);
+    QVERIFY(identity.document.modifiedTime.isValid());
+    QCOMPARE(identity.document.canonicalPath,
+             QFileInfo(path).canonicalFilePath());
+
+    // Identity only hashes: a non-PDF file is still identified successfully.
+    const QString textPath = directory.filePath(QStringLiteral("plain.txt"));
+    {
+        QFile file(textPath);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write("not a pdf"), qint64(9));
+    }
+    const PdfIdentityCheckResult textIdentity =
+        PdfTextExtractor::identifyFile(textPath, context);
+    QVERIFY(textIdentity.success);
+    QVERIFY(textIdentity.document.hasContentHash());
+    QCOMPARE(textIdentity.document.pageCount, 0);
+
+    // Extraction reuses the verified hash and only adds the parsed pages.
+    const PdfTextExtractionResult extraction =
+        PdfTextExtractor::extractFile(path, context, identity);
+    QVERIFY2(extraction.success, qPrintable(extraction.error));
+    QCOMPARE(extraction.document.contentHash, identity.document.contentHash);
+    QCOMPARE(extraction.document.pageCount, 1);
+
+    // An identity that was not produced by identifyFile() is rejected.
+    PdfIdentityCheckResult unverified;
+    unverified.document = identity.document;
+    const PdfTextExtractionResult rejected =
+        PdfTextExtractor::extractFile(path, context, unverified);
+    QVERIFY(!rejected.success);
+    QCOMPARE(rejected.error,
+             QStringLiteral("Document identity is not verified"));
+}
+
+void TestRagP0::testIdentityRejectsDifferentPath() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString first = writeTestPdf(directory);
+    QVERIFY(!first.isEmpty());
+    const QString second =
+        directory.filePath(QStringLiteral("identity-other.pdf"));
+    QVERIFY(QFile::copy(first, second));
+
+    RagJobContext context;
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(first, context);
+    QVERIFY(identity.success);
+
+    const PdfTextExtractionResult result =
+        PdfTextExtractor::extractFile(second, context, identity);
+    QVERIFY(!result.success);
+    QCOMPARE(result.error,
+             QStringLiteral("Document identity does not match the file path"));
+}
+
+void TestRagP0::testIdentityCheckCancellation() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString path = writeTestPdf(directory);
+    QVERIFY(!path.isEmpty());
+
+    RagJobContext context;
+    context.cancellation.cancel();
+    const PdfIdentityCheckResult identity =
+        PdfTextExtractor::identifyFile(path, context);
+    QVERIFY(!identity.success);
+    QCOMPARE(identity.error, QStringLiteral("Extraction cancelled"));
+    QVERIFY(identity.document.contentHash.isEmpty());
 }
 
 void TestRagP0::testExtractionCancellation() {
@@ -543,23 +636,20 @@ void TestRagP0::documentStatsAndPathRemoval() {
     QVERIFY(stats.present);
     QVERIFY(stats.textBytes > 0);
     QCOMPARE(store.documentCount(&error), 1);
-    QCOMPARE(store.vectorCount(document, QStringLiteral("m"),
-                               QStringLiteral("1"), &error),
-             0);
+    const RagEmbeddingIdentity identity =
+        testEmbeddingIdentity(QStringLiteral("m"), QStringLiteral("1"), 2);
+    QCOMPARE(store.vectorCount(document, identity, &error), 0);
 
-    RagIndexStore::VectorChunk vector;
-    vector.chunkId = chunks.first().id;
-    vector.chunkHash = chunks.first().chunkHash;
-    vector.text = chunks.first().text;
-    vector.vector = {1.0f, 0.0f};
-    QVERIFY2(store.storeVectors(document, QStringLiteral("m"),
-                                QStringLiteral("1"), {vector}, {}, &error),
+    QVector<RagIndexStore::VectorChunk> vectors;
+    for (const PdfChunk& chunk : chunks) {
+        vectors.append({chunk.id, chunk.chunkHash, chunk.text, {1.0f, 0.0f}});
+    }
+    QVERIFY2(store.storeVectors(document, identity, vectors, {}, &error),
              qPrintable(error));
-    QCOMPARE(store.vectorCount(document, QStringLiteral("m"),
-                               QStringLiteral("1"), &error),
-             1);
+    QCOMPARE(store.vectorCount(document, identity, &error), 2);
     QVERIFY2(store.documentStats(document, &stats, &error), qPrintable(error));
-    QCOMPARE(stats.vectorCount, 1);
+    QCOMPARE(stats.vectorCount, 2);
+    QCOMPARE(store.publishedVectorCount(&error), 2);
     QVERIFY(stats.vectorBytes > 0);
 
     DocumentKey second = document;
@@ -573,6 +663,92 @@ void TestRagP0::documentStatsAndPathRemoval() {
              qPrintable(error));
     QVERIFY(!store.containsDocument(document, &error));
     QCOMPARE(store.documentCount(&error), 0);
+}
+
+void TestRagP0::extractionCoverageSurvivesCacheAndRollback() {
+    QTemporaryDir directory;
+    const QString path = directory.filePath("coverage.sqlite");
+    DocumentKey document;
+    document.canonicalPath = directory.filePath("partial.pdf");
+    document.contentHash = "partial-document";
+    document.pageCount = 3;
+    const auto chunks =
+        QVector<PdfChunk>{makeChunk(document, "readable", "readable evidence")};
+    const QVector<int> limited{1, 2};
+    QString error;
+    RagIndexStore store;
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    QVERIFY2(store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                   &error, nullptr, &limited),
+             qPrintable(error));
+    store.close();
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(info.extractionCoverageKnown);
+    QCOMPARE(info.limitedTextPages, limited);
+    RagCancellationToken cancelled;
+    cancelled.cancel();
+    const QVector<int> empty;
+    QVERIFY(!store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                   &error, &cancelled, &empty));
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QCOMPARE(info.limitedTextPages, limited);
+    QVERIFY(store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                  &error, nullptr, &empty));
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(info.extractionCoverageKnown);
+    QVERIFY(info.limitedTextPages.isEmpty());
+}
+
+void TestRagP0::coverageMigrationKeepsPublishedVectors() {
+    QTemporaryDir directory;
+    const QString path = directory.filePath("migration.sqlite");
+    DocumentKey document;
+    document.canonicalPath = directory.filePath("legacy.pdf");
+    document.contentHash = "migration-document";
+    document.pageCount = 1;
+    const auto chunk =
+        makeChunk(document, "migration-chunk", "legacy evidence");
+    const auto identity = testEmbeddingIdentity("model", "digest", 2);
+    QString error;
+    RagIndexStore store;
+    QVERIFY(store.open(path, &error));
+    QVERIFY(store.replaceDocument(document, {chunk}, &error));
+    QVERIFY(store.storeVectors(
+        document, identity,
+        {{chunk.id, chunk.chunkHash, chunk.text, {1.0f, 0.0f}}}, {}, &error));
+    store.close();
+    const QString connection = "coverage-migration-fixture";
+    {
+        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setDatabaseName(path);
+        QVERIFY(db.open());
+        QSqlQuery query(db);
+        QVERIFY(query.exec("PRAGMA foreign_keys = OFF"));
+        QVERIFY(query.exec(
+            "CREATE TABLE documents_v6 (document_hash TEXT PRIMARY KEY, "
+            "file_size INTEGER NOT NULL, modified_time TEXT NOT NULL, "
+            "page_count INTEGER NOT NULL, "
+            "extractor_policy TEXT NOT NULL DEFAULT '', chunker_policy TEXT "
+            "NOT NULL DEFAULT '')"));
+        QVERIFY(query.exec(
+            "INSERT INTO documents_v6 SELECT document_hash, file_size, "
+            "modified_time, page_count, extractor_policy, chunker_policy FROM "
+            "documents"));
+        QVERIFY(query.exec("DROP TABLE documents"));
+        QVERIFY(query.exec("ALTER TABLE documents_v6 RENAME TO documents"));
+        QVERIFY(query.exec("PRAGMA user_version = 6"));
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    QCOMPARE(store.vectorCount(document, identity, &error), 1);
+    QCOMPARE(store.documentChunkCount(document, &error), 1);
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(!info.extractionCoverageKnown);
+    QVERIFY(info.limitedTextPages.isEmpty());
 }
 
 QTEST_MAIN(TestRagP0)

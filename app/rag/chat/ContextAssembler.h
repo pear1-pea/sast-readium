@@ -1,5 +1,6 @@
 #pragma once
 #include <QJsonArray>
+#include <QRegularExpression>
 #include "ChatProvider.h"
 namespace Rag {
 /**
@@ -38,12 +39,20 @@ public:
         const RagCancellationToken* cancellation = nullptr);
     static QJsonArray messages(const ChatRequest& request);
     static void fitImagesToBudget(ChatRequest& request);
+    /** Serialized evidence block exactly as sent inside the user message. */
+    static QString evidenceBlock(const RagEvidence& item);
     // UTF-8 byte estimate with message overhead, not a model tokenizer.
     static qint64 estimateInputTokens(const ChatRequest& request);
     static QString budgetError(const ChatRequest& request);
 };
 class CitationValidator {
 public:
+    /**
+     * Citation marker syntax accepted by the validator.
+     *
+     * Shared with the offline evaluator so both parse identical markers.
+     */
+    static QRegularExpression citationPattern();
     static RagAnswer validate(const QString& answer,
                               const QVector<RagEvidence>& sentEvidence,
                               const QString& documentHash);

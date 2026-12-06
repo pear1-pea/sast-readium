@@ -60,6 +60,7 @@ CMakeFiles/
 cmake_install.cmake
 Makefile
 *.cmake
+!/tools/rag_eval_runner/BuildRevision.cmake
 !CMakeLists.txt
 CMakeLists.txt.user*
 CTestTestfile.cmake
@@ -332,3 +333,10 @@ deploy/
 .env.*.local
 
 build-asan/
+
+# RAG evaluation corpus (downloaded by URL; only manifest and annotations are versioned)
+tests/rag_eval/corpus/
+
+# Python bytecode from evaluation scripts
+__pycache__/
+*.pyc

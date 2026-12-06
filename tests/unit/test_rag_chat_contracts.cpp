@@ -15,6 +15,7 @@
 #include "rag/chat/OllamaChatProvider.h"
 #include "rag/chat/PageImageRenderer.h"
 #include "rag/embedding/OllamaEmbeddingProvider.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -274,7 +275,8 @@ private slots:
         ChatServer server;
         server.respond = false;
         QVERIFY(server.server.listen(QHostAddress::LocalHost));
-        OllamaEmbeddingProvider provider("fixture", "v1", server.url(), 2000);
+        OllamaEmbeddingProvider provider(testEmbeddingIdentity("fixture", "v1"),
+                                         server.url(), 2000);
         RagCancellationToken cancel;
         cancel.deadline = QDeadlineTimer(80);
         QElapsedTimer elapsed;

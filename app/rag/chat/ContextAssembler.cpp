@@ -13,6 +13,26 @@ namespace {
 // deliberately generous constant used for budgeting only.
 constexpr qint64 kMessageOverheadTokens = 16;
 
+QString withoutEvidenceHeaders(QString text) {
+    static const QRegularExpression headers(
+        QStringLiteral("\\[(?:chunk_id|pages?)=[^\\]\\r\\n]*(?:\\]|(?=\\r?\\n|$"
+                       "))|\\[/chunk\\]"));
+    text.remove(headers);
+    const int open = text.lastIndexOf('[');
+    if (open >= 0) {
+        const QString tail = text.mid(open);
+        for (const auto& prefix :
+             {QStringLiteral("[chunk_id="), QStringLiteral("[page="),
+              QStringLiteral("[pages="), QStringLiteral("[/chunk]")}) {
+            if (prefix.startsWith(tail)) {
+                text.truncate(open);
+                break;
+            }
+        }
+    }
+    return text;
+}
+
 QString citationSnippet(const QString& text) {
     QString snippet = text.simplified();
     constexpr int kMaxSnippetLength = 160;
@@ -36,14 +56,14 @@ QString pageHeader(const RagEvidence& item) {
     return QStringLiteral("\n[page=%1]").arg(item.pageStart + 1);
 }
 
-QString evidenceBlock(const RagEvidence& item) {
+qint64 utf8Size(const QString& text) { return text.toUtf8().size(); }
+}  // namespace
+
+QString ContextAssembler::evidenceBlock(const RagEvidence& item) {
     return QStringLiteral("\n[chunk_id=%1]").arg(item.chunkId) +
            pageHeader(item) + QLatin1Char('\n') + item.text +
            QStringLiteral("\n[/chunk]\n");
 }
-
-qint64 utf8Size(const QString& text) { return text.toUtf8().size(); }
-}  // namespace
 
 ChatRequest ContextAssembler::assemble(const QString& question,
                                        const QVector<RagEvidence>& evidence,
@@ -349,6 +369,13 @@ QString pageLabel(const RagEvidence& evidence) {
     return QStringLiteral("第 %1 页").arg(evidence.pageStart + 1);
 }
 
+QRegularExpression CitationValidator::citationPattern() {
+    // Accept both the prompt's `[[cite:id]]` and the `[cite:id]` form some
+    // models produce; an unknown id is dropped instead of leaked as text.
+    return QRegularExpression(
+        QStringLiteral("\\[{1,2}cite:([^\\]\\r\\n]+)\\]{1,2}"));
+}
+
 RagAnswer CitationValidator::validate(const QString& answer,
                                       const QVector<RagEvidence>& sentEvidence,
                                       const QString& documentHash) {
@@ -359,16 +386,14 @@ RagAnswer CitationValidator::validate(const QString& answer,
     }
     RagAnswer result;
     QHash<QString, int> numbers;
-    // Accept both the prompt's `[[cite:id]]` and the `[cite:id]` form some
-    // models produce; an unknown id is dropped instead of leaked as text.
-    const QRegularExpression pattern(
-        QStringLiteral("\\[{1,2}cite:([^\\]\\r\\n]+)\\]{1,2}"));
-    auto iterator = pattern.globalMatch(answer);
+    const QRegularExpression pattern = citationPattern();
+    const QString visibleAnswer = withoutEvidenceHeaders(answer);
+    auto iterator = pattern.globalMatch(visibleAnswer);
     int offset = 0;
     while (iterator.hasNext()) {
         const auto match = iterator.next();
         const QString prefix =
-            answer.mid(offset, match.capturedStart() - offset);
+            visibleAnswer.mid(offset, match.capturedStart() - offset);
         result.text += prefix;
         result.plainText += prefix;
 
@@ -402,7 +427,7 @@ RagAnswer CitationValidator::validate(const QString& answer,
         }
         offset = match.capturedEnd();
     }
-    const QString tail = answer.mid(offset);
+    const QString tail = visibleAnswer.mid(offset);
     result.text += tail;
     result.plainText += tail;
     result.text = result.text.trimmed();

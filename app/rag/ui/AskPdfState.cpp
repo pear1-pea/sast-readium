@@ -111,6 +111,8 @@ QString askPdfStatusText(const AskPdfViewInput& input) {
             QString semantic;
             switch (input.embeddingState) {
                 case RagEmbeddingState::Pending:
+                    semantic = QStringLiteral("正在确认 embedding 模型");
+                    break;
                 case RagEmbeddingState::Running:
                     semantic = QStringLiteral("语义检索准备中 %1/%2")
                                    .arg(input.embeddedChunkCount)
@@ -216,6 +218,13 @@ AskPdfStateView askPdfStateView(const AskPdfViewInput& input) {
                                     QStringLiteral("请检查文件权限后重试。"),
                                     QStringLiteral("重试"),
                                     AskPdfStateAction::RebuildIndex);
+                case RagIndexFailureReason::FileChanged:
+                    return makeView(
+                        state,
+                        QStringLiteral("PDF 文件在建立索引时发生了变化。"),
+                        QStringLiteral("请重新建立索引以使用当前文件内容。"),
+                        QStringLiteral("重建索引"),
+                        AskPdfStateAction::RebuildIndex);
                 case RagIndexFailureReason::NoPages:
                     return makeView(state,
                                     QStringLiteral("PDF 没有可读取的页面。"),

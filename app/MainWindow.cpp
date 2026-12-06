@@ -325,7 +325,8 @@ void MainWindow::initConnection() {
                         snapshot.state, snapshot.chunkCount, snapshot.error,
                         snapshot.embeddingState, snapshot.embeddedChunkCount,
                         snapshot.embeddingError, snapshot.failureReason,
-                        snapshot.processedPages, snapshot.totalPages);
+                        snapshot.processedPages, snapshot.totalPages,
+                        snapshot.limitedTextPages);
                 });
         connect(askWidget, &Rag::AskPdfWidget::questionSubmitted, this,
                 [this](const QString& question) {
@@ -576,7 +577,8 @@ void MainWindow::initConnection() {
             snapshot.state, snapshot.chunkCount, snapshot.error,
             snapshot.embeddingState, snapshot.embeddedChunkCount,
             snapshot.embeddingError, snapshot.failureReason,
-            snapshot.processedPages, snapshot.totalPages);
+            snapshot.processedPages, snapshot.totalPages,
+            snapshot.limitedTextPages);
         askWidget->setAnswerEnabled(m_ragCoordinator->settings().chatEnabled());
         askWidget->setEmbeddingEnabled(
             m_ragCoordinator->settings().embeddingsEnabled());

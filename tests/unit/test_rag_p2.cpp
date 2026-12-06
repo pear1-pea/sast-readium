@@ -7,6 +7,7 @@
 #include "rag/chat/CitationDiagnostics.h"
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -14,8 +15,10 @@ namespace {
 
 class FixedEmbedding : public EmbeddingProvider {
 public:
-    QString modelId() const override { return QStringLiteral("fixture-model"); }
-    QString modelVersion() const override { return QStringLiteral("v1"); }
+    RagEmbeddingIdentity identity() const override {
+        return testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                     QStringLiteral("v1"), 2);
+    }
     QVector<QVector<float>> embed(const QStringList& texts,
                                   const RagCancellationToken&,
                                   QString* error) override {
@@ -33,8 +36,10 @@ public:
 
 class FailingEmbedding : public EmbeddingProvider {
 public:
-    QString modelId() const override { return QStringLiteral("fixture-model"); }
-    QString modelVersion() const override { return QStringLiteral("v1"); }
+    RagEmbeddingIdentity identity() const override {
+        return testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                     QStringLiteral("v1"), 2);
+    }
     QVector<QVector<float>> embed(const QStringList&,
                                   const RagCancellationToken&,
                                   QString* error) override {
@@ -79,6 +84,43 @@ private slots:
     void citationDiagnosticsExcludeExplicitRefusals();
     void citationDiagnosticsAvoidRefusalSubstrings();
     void citationDiagnosticsRetainUnknownOnlyMarkers();
+    void testExpansionFinalMergeRespectsCharacterLimit();
+    void pureRrfKeepsNecessarySamePageSteps() {
+        QTemporaryDir directory;
+        const QString database = directory.filePath("ablation.sqlite");
+        DocumentKey doc;
+        doc.canonicalPath = directory.filePath("steps.pdf");
+        doc.contentHash = "steps";
+        doc.pageCount = 2;
+        RagIndexStore store;
+        QString error;
+        QVERIFY(store.open(database, &error));
+        QVERIFY(store.replaceDocument(
+            doc,
+            {chunk(doc, "step-a", "alpha alpha alpha", 0),
+             chunk(doc, "step-b", "alpha alpha alpha", 0),
+             chunk(doc, "other", "alpha unrelated filler words", 1)},
+            &error));
+        HybridRetriever retriever(database);
+        const RetrievalRankingPolicy pure{false, false, false, false};
+        const auto allSteps = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
+            HybridRetriever::RetrievalMode::LexicalOnly, pure);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(allSteps.size(), 2);
+        QCOMPARE(allSteps[0].pageStart, 0);
+        QCOMPARE(allSteps[1].pageStart, 0);
+        const auto production = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
+            HybridRetriever::RetrievalMode::LexicalOnly);
+        QCOMPARE(production.size(), 2);
+        QCOMPARE(production[1].pageStart, 1);
+        const auto explicitDefault = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
+            HybridRetriever::RetrievalMode::LexicalOnly, {});
+        QCOMPARE(explicitDefault[0].chunkId, production[0].chunkId);
+        QCOMPARE(explicitDefault[1].chunkId, production[1].chunkId);
+    }
 };
 
 void TestRagP2::testVectorCacheAndHybridRetrieval() {
@@ -99,37 +141,29 @@ void TestRagP2::testVectorCacheAndHybridRetrieval() {
     QVERIFY2(store.replaceDocument(doc, {lexical, semantic}, &error),
              qPrintable(error));
     FixedEmbedding provider;
-    QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       provider.modelVersion(), 0, &error)
-                 .size(),
-             2);
+    const RagEmbeddingIdentity identity = provider.identity();
+    QCOMPARE(store.chunksMissingVectors(doc, identity, 0, &error).size(), 2);
     RagCancellationToken cancel;
-    QVERIFY2(
-        store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
-                           {{lexical.id, lexical.chunkHash, {}, {0, 1}},
-                            {semantic.id, semantic.chunkHash, {}, {1, 0}}},
-                           cancel, &error),
-        qPrintable(error));
+    QVERIFY2(store.storeVectors(doc, identity,
+                                {{lexical.id, lexical.chunkHash, {}, {0, 1}},
+                                 {semantic.id, semantic.chunkHash, {}, {1, 0}}},
+                                cancel, &error),
+             qPrintable(error));
+    QCOMPARE(store.chunksMissingVectors(doc, identity, 0, &error).size(), 0);
     QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       provider.modelVersion(), 0, &error)
-                 .size(),
-             0);
-    QCOMPARE(store
-                 .chunksMissingVectors(doc, provider.modelId(),
-                                       QStringLiteral("v2"), 0, &error)
+                 .chunksMissingVectors(
+                     doc,
+                     testEmbeddingIdentity(QStringLiteral("fixture-model"),
+                                           QStringLiteral("v2"), 2),
+                     0, &error)
                  .size(),
              2);
-    QVERIFY(store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
-                               {{lexical.id, lexical.chunkHash, {}, {0, 1, 0}}},
-                               cancel, &error));
-    QCOMPARE(store
-                 .loadVectors(doc, provider.modelId(), provider.modelVersion(),
-                              &error)
-                 .size(),
-             1);
-    QVERIFY(store.storeVectors(doc, provider.modelId(), provider.modelVersion(),
+    // A vector whose dimension differs from the resolved identity is refused.
+    QVERIFY(!store.storeVectors(
+        doc, identity, {{lexical.id, lexical.chunkHash, {}, {0, 1, 0}}}, cancel,
+        &error));
+    QCOMPARE(store.loadVectors(doc, identity, &error).size(), 2);
+    QVERIFY(store.storeVectors(doc, identity,
                                {{lexical.id, lexical.chunkHash, {}, {0, 1}},
                                 {semantic.id, semantic.chunkHash, {}, {1, 0}}},
                                cancel, &error));
@@ -182,11 +216,7 @@ void TestRagP2::testVectorCacheAndHybridRetrieval() {
     QVERIFY(store.replaceDocument(
         next, {chunk(next, QStringLiteral("new"), QStringLiteral("fresh"), 0)},
         &error));
-    QCOMPARE(store
-                 .loadVectors(doc, provider.modelId(), provider.modelVersion(),
-                              &error)
-                 .size(),
-             0);
+    QCOMPARE(store.loadVectors(doc, identity, &error).size(), 0);
 }
 
 void TestRagP2::testExpansionJoinsCrossPagePremise() {
@@ -447,6 +477,44 @@ void TestRagP2::citationDiagnosticsRetainUnknownOnlyMarkers() {
     summary = CitationDiagnostics::summarize({markerOnly});
     QCOMPARE(summary.totalCitationMarkers, 0);
     QVERIFY(!summary.unknownCitationIdRate.has_value());
+}
+
+void TestRagP2::testExpansionFinalMergeRespectsCharacterLimit() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(dir.filePath(QStringLiteral("chain.sqlite")), &error),
+             qPrintable(error));
+    DocumentKey doc;
+    doc.canonicalPath = QStringLiteral("chain.pdf");
+    doc.contentHash = QStringLiteral("chain-hash");
+    doc.pageCount = 3;
+    const QString first = QStringLiteral("a").repeated(100);
+    const QString second = QStringLiteral("b").repeated(100);
+    const QString third = QStringLiteral("c").repeated(100);
+    QVERIFY2(store.replaceDocument(
+                 doc,
+                 {rangedChunk(doc, QStringLiteral("p0"), first, 0, 0),
+                  rangedChunk(doc, QStringLiteral("p1"), second, 1, 0),
+                  rangedChunk(doc, QStringLiteral("p2"), third, 2, 0)},
+                 &error),
+             qPrintable(error));
+    auto firstAnchor = store.evidenceByIds(doc, {QStringLiteral("p0")}, &error);
+    auto lastAnchor = store.evidenceByIds(doc, {QStringLiteral("p2")}, &error);
+    QCOMPARE(firstAnchor.size(), 1);
+    QCOMPARE(lastAnchor.size(), 1);
+    firstAnchor.first().rank = 0;
+    lastAnchor.first().rank = 1;
+    EvidenceExpansion options;
+    options.maxCharacters = 250;
+    const auto expanded = EvidenceExpander::expand(
+        {firstAnchor.first(), lastAnchor.first()}, store, doc, options, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(expanded.size(), 2);
+    for (const auto& item : expanded) {
+        QVERIFY(item.text.size() <= options.maxCharacters);
+    }
 }
 
 QTEST_MAIN(TestRagP2)

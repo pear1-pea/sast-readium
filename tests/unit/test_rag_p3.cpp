@@ -24,6 +24,7 @@
 #include "rag/ui/AskPdfState.h"
 #include "rag/ui/AskPdfTurnCard.h"
 #include "rag/ui/AskPdfWidget.h"
+#include "rag_test_identity.h"
 using namespace Rag;
 class TestRagP3 : public QObject {
     Q_OBJECT
@@ -41,11 +42,77 @@ private slots:
     void citationPageLabels();
     void streamingHidesCitationMarkers();
     void streamingHidesSingleBracketMarkers();
+    void echoedEvidenceHeadersStayInternal() {
+        const QString headers = QStringLiteral(
+            "[chunk_id=chunk_a]\n[pages=12-13]\n[page=12]\n[/chunk]");
+        const QString raw = "before " + headers + " after [note] [1]";
+        const QString expected =
+            QStringLiteral("before \n\n\n after [note] [1]");
+        const auto answer = CitationValidator::validate(raw, {}, "doc");
+        QCOMPARE(answer.plainText, expected);
+        QCOMPARE(answer.text, expected);
+        QVERIFY(answer.citations.isEmpty());
+        for (int split = 0; split <= raw.size(); ++split) {
+            RagConversationModel model;
+            RagConversationTurn turn;
+            turn.id = "echo";
+            model.appendTurn(turn);
+            model.appendAnswerDelta(turn.id, raw.left(split));
+            QVERIFY(!model.turn(turn.id)->answerText.contains("chunk_"));
+            model.appendAnswerDelta(turn.id, raw.mid(split));
+            QCOMPARE(model.turn(turn.id)->answerText, expected);
+        }
+        RagConversationModel longHeaderModel;
+        RagConversationTurn longTurn;
+        longTurn.id = "long-echo";
+        longHeaderModel.appendTurn(longTurn);
+        const QString longHeader = "[chunk_id=" + QString(700, 'x') + "]";
+        for (const QChar character : longHeader) {
+            longHeaderModel.appendAnswerDelta(longTurn.id, QString(character));
+            QVERIFY(longHeaderModel.turn(longTurn.id)->answerText.isEmpty());
+        }
+        longHeaderModel.appendAnswerDelta(longTurn.id, "answer");
+        QCOMPARE(longHeaderModel.turn(longTurn.id)->answerText,
+                 QStringLiteral("answer"));
+        for (const auto& partial :
+             {QStringLiteral("[chunk_i"), QStringLiteral("[chunk_id=chunk_a"),
+              QStringLiteral("[pages=12-")}) {
+            QCOMPARE(CitationValidator::validate("answer " + partial, {}, "doc")
+                         .plainText,
+                     QStringLiteral("answer"));
+        }
+    }
     void beginAnswerDropsInterruptedMarker();
     void answerCopyShortcutKeepsPages();
     void conversationViewFollowsModel();
     void askPdfWidgetSubmitsAndClearsConversation();
     void statusAndSettingsButton();
+    void limitedExtractionNoticeStaysSeparateFromNoEvidence() {
+        AskPdfWidget widget;
+        DocumentKey document;
+        document.canonicalPath = QStringLiteral("/tmp/mixed.pdf");
+        document.contentHash = QStringLiteral("mixed-document");
+        document.pageCount = 359;
+        widget.setDocumentContext(document);
+        widget.setIndexState(RagIndexState::Ready, 3, {},
+                             RagEmbeddingState::Disabled, 0, {},
+                             RagIndexFailureReason::None, 359, 359, {336});
+        auto* notice = widget.findChild<QLabel*>("askPdfExtractionNotice");
+        QVERIFY(notice);
+        QVERIFY(!notice->isHidden());
+        QVERIFY(notice->text().contains(QStringLiteral("337")));
+        QVERIFY(notice->text().contains(QStringLiteral("空白页或扫描图像")));
+        widget.setClearing(true);
+        QVERIFY(notice->isHidden());
+        widget.setClearing(false);
+        QVERIFY(!notice->isHidden());
+        document.canonicalPath = QStringLiteral("/tmp/other.pdf");
+        document.contentHash = QStringLiteral("other-document");
+        widget.setDocumentContext(document);
+        QVERIFY(notice->isHidden());
+        widget.setIndexState(RagIndexState::Ready, 3);
+        QVERIFY(notice->isHidden());
+    }
     void citationLabels() {
         RagConversationTurn turn;
         turn.id = "turn_a";
@@ -206,7 +273,8 @@ private slots:
                         const QByteArray body =
                             "{\"message\":{\"content\":\"ok\"},\"done\":false,"
                             "\"prompt_eval_count\":42}\n"
-                            "{\"message\":{\"content\":\"\"},\"done\":true}\n";
+                            "{\"message\":{\"content\":\"\"},\"done\":true,"
+                            "\"eval_count\":3}\n";
                         socket->write(
                             "HTTP/1.1 200 OK\r\nContent-Type: "
                             "application/x-ndjson\r\nContent-Length: " +
@@ -229,10 +297,15 @@ private slots:
         auto* task = provider.generate(request, this);
         QSignalSpy done(task, &ChatTask::completed);
         QSignalSpy tokens(task, &ChatTask::promptEvaluated);
+        QSignalSpy uploaded(task, &ChatTask::requestUploaded);
+        QSignalSpy answerTokens(task, &ChatTask::answerEvaluated);
         task->start();
         QTRY_COMPARE(done.count(), 1);
+        QCOMPARE(uploaded.count(), 1);
         QCOMPARE(tokens.count(), 1);
         QCOMPARE(tokens.first().first().toInt(), 42);
+        QCOMPARE(answerTokens.count(), 1);
+        QCOMPARE(answerTokens.first().first().toInt(), 3);
 
         const int headerEnd = received.indexOf("\r\n\r\n");
         QVERIFY(headerEnd > 0);
@@ -248,12 +321,93 @@ private slots:
         const auto options = body.value("options").toObject();
         QCOMPARE(options.value("num_ctx").toInt(), 2048);
         QCOMPARE(options.value("num_predict").toInt(), 512);
+        // Product requests leave sampling to the server default.
+        QVERIFY(!options.contains("temperature"));
+        QVERIFY(!options.contains("seed"));
         const auto messages = body.value("messages").toArray();
         QCOMPARE(messages.first().toObject().value("content").toString(),
                  request.systemPrompt);
         QCOMPARE(messages.last().toObject().value("content").toString(),
                  request.question + "\nEvidence:\n" + request.context);
         delete task;
+    }
+
+    void samplingOptionsAreOptional() {
+        const auto fillOptions = [this](OllamaSamplingOptions sampling,
+                                        QJsonObject* options) {
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            QByteArray received;
+            connect(&server, &QTcpServer::newConnection, this, [&]() {
+                auto* socket = server.nextPendingConnection();
+                connect(
+                    socket, &QTcpSocket::readyRead, socket,
+                    [socket, &received]() {
+                        received += socket->readAll();
+                        if (socket->property("sent").toBool())
+                            return;
+                        const int headerEnd = received.indexOf("\r\n\r\n");
+                        if (headerEnd < 0)
+                            return;
+                        int length = 0;
+                        for (const auto& line :
+                             received.left(headerEnd).split('\n')) {
+                            if (line.toLower().startsWith("content-length:"))
+                                length = line.mid(15).trimmed().toInt();
+                        }
+                        if (received.size() < headerEnd + 4 + length)
+                            return;
+                        socket->setProperty("sent", true);
+                        const QByteArray body =
+                            "{\"message\":{\"content\":\"ok\"},"
+                            "\"done\":true}\n";
+                        socket->write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: "
+                            "application/x-ndjson\r\nContent-Length: " +
+                            QByteArray::number(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + body);
+                    });
+            });
+
+            ChatRequest request;
+            request.question = QStringLiteral("question");
+            OllamaChatProvider provider(
+                "fixture",
+                QUrl(QString("http://127.0.0.1:%1/api/chat")
+                         .arg(server.serverPort())),
+                120000, 45000, sampling);
+            auto* task = provider.generate(request, this);
+            QSignalSpy done(task, &ChatTask::completed);
+            task->start();
+            QTRY_COMPARE(done.count(), 1);
+            delete task;
+
+            const int headerEnd = received.indexOf("\r\n\r\n");
+            QVERIFY(headerEnd > 0);
+            int length = 0;
+            for (const auto& line : received.left(headerEnd).split('\n')) {
+                if (line.toLower().startsWith("content-length:"))
+                    length = line.mid(15).trimmed().toInt();
+            }
+            *options =
+                QJsonDocument::fromJson(received.mid(headerEnd + 4, length))
+                    .object()
+                    .value("options")
+                    .toObject();
+        };
+
+        QJsonObject defaults;
+        fillOptions({}, &defaults);
+        QVERIFY(!defaults.contains("temperature"));
+        QVERIFY(!defaults.contains("seed"));
+
+        OllamaSamplingOptions pinned;
+        pinned.temperature = 0.0;
+        pinned.seed = 7;
+        QJsonObject configured;
+        fillOptions(pinned, &configured);
+        QCOMPARE(configured.value("temperature").toDouble(), 0.0);
+        QCOMPARE(configured.value("seed").toInt(), 7);
     }
 
     void chatRejectsRequestOverBudget() {
@@ -263,9 +417,11 @@ private slots:
         auto* task = provider.generate(request, this);
         QSignalSpy failed(task, &ChatTask::failed);
         QSignalSpy done(task, &ChatTask::completed);
+        QSignalSpy uploaded(task, &ChatTask::requestUploaded);
         task->start();
         QTRY_COMPARE(failed.count(), 1);
         QCOMPARE(done.count(), 0);
+        QCOMPARE(uploaded.count(), 0);
         QVERIFY(!failed.first().at(1).toString().isEmpty());
         delete task;
     }
@@ -360,7 +516,12 @@ private slots:
                     [socket]() { socket->readAll(); });
         });
 
-        OllamaEmbeddingProvider provider("fixture", "v1", 100);
+        OllamaEmbeddingProvider provider(
+            testEmbeddingIdentity(QStringLiteral("fixture"),
+                                  QStringLiteral("v1"), 2),
+            QUrl(QStringLiteral("http://127.0.0.1:%1/api/embed")
+                     .arg(server.serverPort())),
+            100);
         RagCancellationToken cancel;
         QString error;
         QElapsedTimer timer;
@@ -536,6 +697,11 @@ void TestRagP3::askPdfStateCopy() {
     QVERIFY(view.title.contains(QStringLiteral("本地索引")));
     QCOMPARE(view.secondaryAction, AskPdfStateAction::ClearIndex);
 
+    input.failureReason = RagIndexFailureReason::FileChanged;
+    view = askPdfStateView(input);
+    QVERIFY(view.title.contains(QStringLiteral("发生了变化")));
+    QCOMPARE(view.primaryAction, AskPdfStateAction::RebuildIndex);
+
     input.indexState = RagIndexState::Unsupported;
     input.failureReason = RagIndexFailureReason::ScannedImage;
     view = askPdfStateView(input);
@@ -579,10 +745,16 @@ void TestRagP3::askPdfStatePanelActions() {
 void TestRagP3::askPdfProgressCopy() {
     AskPdfProgressInput input;
     input.embeddingsEnabled = true;
+    input.indexState = RagIndexState::CheckingCache;
+    auto view = askPdfProgressView(input);
+    QVERIFY(view.visible);
+    QVERIFY(view.indeterminate);
+    QVERIFY(view.text.contains(QStringLiteral("校验文件")));
+
     input.indexState = RagIndexState::Extracting;
     input.totalPages = 12;
     input.processedPages = 3;
-    auto view = askPdfProgressView(input);
+    view = askPdfProgressView(input);
     QVERIFY(view.visible);
     QVERIFY(!view.indeterminate);
     // Stage-local progress: 3 of 12 pages is 25%, not a cumulative 15%.

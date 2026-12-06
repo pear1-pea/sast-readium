@@ -1,8 +1,11 @@
 #pragma once
 
 #include <QByteArray>
+#include <QCryptographicHash>
+#include <QDataStream>
 #include <QDateTime>
 #include <QDeadlineTimer>
+#include <QIODevice>
 #include <QMetaType>
 #include <QRectF>
 #include <QSizeF>
@@ -242,17 +245,60 @@ enum class RagIndexFailureReason {
     NoPages,
     ScannedImage,
     Database,
+    FileChanged,
     Unknown
 };
 
+/**
+ * Fully resolved embedding model identity.
+ *
+ * User configuration only supplies endpoint + model tag. Revision (the model
+ * digest reported by the service), provider and encoding policy are resolved
+ * at runtime, and the dimension is confirmed by the first successful batch.
+ * Unresolved identities must not be used to load or store vectors.
+ */
 struct RagEmbeddingIdentity {
+    QString provider;
+    QString endpoint;
     QString model;
-    QString version;
+    /** Immutable service revision (Ollama digest) when known. */
+    QString revision;
+    /** Client encoding policy: input normalisation, prefixes, truncation. */
+    QString policy;
+    /** Confirmed output dimension; 0 until the first vector is produced. */
+    int dimension = 0;
 
-    bool isEmpty() const { return model.isEmpty() || version.isEmpty(); }
+    bool isResolved() const {
+        return !provider.isEmpty() && !endpoint.isEmpty() && !model.isEmpty() &&
+               !revision.isEmpty() && !policy.isEmpty();
+    }
+
+    /**
+     * Stable key for a vector set. Built from an explicit, versioned,
+     * length-prefixed field order rather than string concatenation.
+     * Dimension is deliberately excluded: it is validation data, not proof of
+     * model compatibility.
+     */
+    QString key() const {
+        if (!isResolved()) {
+            return {};
+        }
+        QByteArray canonical;
+        QDataStream stream(&canonical, QIODevice::WriteOnly);
+        stream.setVersion(QDataStream::Qt_6_0);
+        stream << quint32(1) << provider << endpoint << model << revision
+               << policy;
+        return QString::fromLatin1(
+            QCryptographicHash::hash(canonical, QCryptographicHash::Sha256)
+                .toHex());
+    }
+
+    bool isEmpty() const { return !isResolved(); }
 
     bool operator==(const RagEmbeddingIdentity& other) const {
-        return model == other.model && version == other.version;
+        return provider == other.provider && endpoint == other.endpoint &&
+               model == other.model && revision == other.revision &&
+               policy == other.policy && dimension == other.dimension;
     }
     bool operator!=(const RagEmbeddingIdentity& other) const {
         return !(*this == other);
@@ -270,6 +316,7 @@ struct RagDocumentSnapshot {
     int totalPages = 0;
     int chunkCount = 0;
     QString error;
+    QVector<int> limitedTextPages;
     RagEmbeddingState embeddingState = RagEmbeddingState::Disabled;
     RagEmbeddingIdentity embeddingIdentity;
     int embeddedChunkCount = 0;
@@ -289,6 +336,9 @@ struct RagDocumentIndexStats {
 struct RagIndexStats {
     qint64 databaseBytes = 0;
     int documentCount = 0;
+    /** Sum of current published chunk counts across all identities/documents.
+     */
+    int cachedVectorCount = 0;
     RagDocumentIndexStats current;
 };
 

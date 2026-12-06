@@ -1,0 +1,3312 @@
+{
+  "schema_version": 2,
+  "corpus_id": "rag-real-baseline-2026-10",
+  "geometry": {
+    "unit": "pdf point (1/72 inch)",
+    "origin": "top-left",
+    "y_axis": "down",
+    "page_box": "Poppler Page::pageSizeF",
+    "rotation": "as rendered by Poppler"
+  },
+  "notes": "Candidate v3: 65 questions, AI-authored/reviewed; not a replacement for signed v2. Added two-column and real table-cell probes.",
+  "questions": [
+    {
+      "question_id": "rfc9110-safe-method-pilot",
+      "document_id": "rfc9110",
+      "category": "keyword",
+      "question": "According to RFC 9110, what does it mean for an HTTP request method to be safe?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc-s1",
+          "pdf_page_index": 71,
+          "page_label": "p. 72 of PDF",
+          "quote": "Request methods are considered \"safe\" if their defined semantics are essentially read-only",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              65.90625000000001,
+              579.9921374045415,
+              428.8595295249329,
+              13.599667968240055
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        },
+        {
+          "evidence_id": "rfc-s2",
+          "pdf_page_index": 71,
+          "page_label": "p. 72 of PDF",
+          "quote": "the client does not request, and does not expect, any state change on the origin server",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              65.90625000000001,
+              593.5897956918473,
+              404.4601252289732,
+              13.599667968240055
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "The method has essentially read-only semantics.",
+        "The client does not request or expect any state change on the origin server."
+      ],
+      "expected_pages": [
+        71
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "rfc9110-idempotent-definition",
+      "document_id": "rfc9110",
+      "category": "keyword",
+      "question": "What does RFC 9110 mean when it calls a request method \"idempotent\"?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc-i1",
+          "pdf_page_index": 72,
+          "page_label": "p. 73 of PDF",
+          "quote": "A request method is considered \"idempotent\" if the intended effect on the server of multiple\nidentical requests with that method is the same as the effect for a single such request.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              65.90625000000001,
+              425.58978944000216,
+              431.34946873382415,
+              13.599667968239999
+            ],
+            [
+              65.90625000000001,
+              439.19134697210905,
+              400.0002341158589,
+              13.599667968239999
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "The intended effect of multiple identical requests is the same as one request."
+      ],
+      "expected_pages": [
+        72
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "rfc9110-safe-methods-list",
+      "document_id": "rfc9110",
+      "category": "paraphrase",
+      "question": "Which request methods does RFC 9110 define as safe?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc-sm1",
+          "pdf_page_index": 72,
+          "page_label": "p. 73 of PDF",
+          "quote": "Of the request methods defined by this specification, the GET, HEAD, OPTIONS, and TRACE\nmethods are defined to be safe.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              65.90625000000001,
+              148.49603363186912,
+              424.72922534060694,
+              13.59967607895885
+            ],
+            [
+              65.90625000000001,
+              162.097604742588,
+              147.24640502377514,
+              13.599667968239999
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "GET, HEAD, OPTIONS, and TRACE are defined to be safe."
+      ],
+      "expected_pages": [
+        72
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "rfc9110-safe-method-location",
+      "document_id": "rfc9110",
+      "category": "location",
+      "question": "Where does RFC 9110 define safe methods?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc-l1",
+          "pdf_page_index": 71,
+          "page_label": "p. 72 of PDF",
+          "quote": "9.2.1. Safe Methods",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              65.90625000000001,
+              561.6913547425879,
+              99.87756151969204,
+              13.599667968240055
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Section 9.2.1, PDF p.72."
+      ],
+      "expected_pages": [
+        71
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "rfc9110-safe-method-unanswerable",
+      "document_id": "rfc9110",
+      "category": "unanswerable",
+      "question": "What is the maximum allowed response body size for a safe method?",
+      "answerability": "unanswerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [],
+      "expected_answer_points": [],
+      "expected_pages": [],
+      "notes": "RFC 9110 does not prescribe a maximum response body size here."
+    },
+    {
+      "question_id": "nist63b-password-length",
+      "document_id": "nist-sp800-63b-4",
+      "category": "keyword",
+      "question": "What minimum password lengths does NIST SP 800-63B-4 require for single-factor and multi-factor use?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63b-p1",
+          "pdf_page_index": 24,
+          "page_label": "p. 25 of PDF",
+          "quote": "1. Verifiers and CSPs SHALL require passwords that are used as a single-factor\nauthentication mechanism to be a minimum of 15 characters in length. Verifiers\nand CSPs MAY allow passwords that are only used as part of multi-factor\nauthentication processes to be shorter but SHALL require them to be a minimum\nof eight characters in length.",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              104.833,
+              330.08223,
+              378.3297933650001,
+              10.221525000000042
+            ],
+            [
+              119.88799999999999,
+              344.52823000000006,
+              387.4340176350002,
+              10.221524999999986
+            ],
+            [
+              119.88799999999999,
+              358.97423000000003,
+              352.8508231350002,
+              10.221525000000042
+            ],
+            [
+              119.88799999999999,
+              373.42023000000006,
+              392.74174909000004,
+              10.221524999999986
+            ],
+            [
+              119.888,
+              387.8662300000001,
+              138.23687245500017,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "At least 15 characters for single-factor authentication.",
+        "At least 8 characters when the password is only part of multi-factor authentication."
+      ],
+      "expected_pages": [
+        24
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63b-blocklist",
+      "document_id": "nist-sp800-63b-4",
+      "category": "paraphrase",
+      "question": "What must verifiers compare a new or changed password against?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63b-b1",
+          "pdf_page_index": 25,
+          "page_label": "p. 26 of PDF",
+          "quote": "When processing a request to establish or change a password, verifiers SHALL compare\nthe prospective secret against a blocklist that contains known commonly used, expected,\nor compromised passwords.",
+          "role": "step",
+          "rects_pdf_points": [
+            [
+              90,
+              250.44022999999996,
+              422.55014068,
+              10.221525000000014
+            ],
+            [
+              90,
+              264.88523000000004,
+              430.06558350000023,
+              10.221524999999986
+            ],
+            [
+              90,
+              279.33123000000006,
+              136.4663010900001,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "A blocklist of commonly used, expected, or compromised passwords."
+      ],
+      "expected_pages": [
+        25
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63b-aal2",
+      "document_id": "nist-sp800-63b-4",
+      "category": "multi-evidence",
+      "question": "What two authentication properties are required at AAL2?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63b-a1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Proof of the possession and control of two distinct authentication factors\nis required.",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              164.45210568000007,
+              279.3312300000003,
+              353.6700114550001,
+              10.221524999999986
+            ],
+            [
+              90.00000000000006,
+              293.7772300000003,
+              54.64871991000001,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63b-a2",
+          "pdf_page_index": 17,
+          "page_label": "p. 18 of PDF",
+          "quote": "Verifiers SHALL offer at least one phishing-resistant authentication option at AAL2, as\ndescribed in Sec. 3.2.5.",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              90,
+              479.80523000000005,
+              412.72486582000033,
+              10.221524999999986
+            ],
+            [
+              89.99999999999996,
+              494.25123,
+              111.261442,
+              10.221525000000042
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Proof of possession and control of two distinct authentication factors.",
+        "At least one phishing-resistant authentication option."
+      ],
+      "expected_pages": [
+        12,
+        17
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63b-rate-limit-location",
+      "document_id": "nist-sp800-63b-4",
+      "category": "location",
+      "question": "Where does NIST SP 800-63B-4 describe rate limiting (throttling) for authentication?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63b-l1",
+          "pdf_page_index": 40,
+          "page_label": "p. 41 of PDF",
+          "quote": "3.2.2. Rate Limiting (Throttling)",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              90,
+              356.3165900000001,
+              163.89279261000004,
+              10.269344999999987
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Section 3.2.2, PDF p.41."
+      ],
+      "expected_pages": [
+        40
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63b-hash-unanswerable",
+      "document_id": "nist-sp800-63b-4",
+      "category": "unanswerable",
+      "question": "Which exact password hashing algorithm is mandatory?",
+      "answerability": "unanswerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [],
+      "expected_answer_points": [],
+      "expected_pages": [],
+      "notes": "The document requires a suitable password hashing scheme but does not mandate one exact algorithm."
+    },
+    {
+      "question_id": "nist63a-outcomes",
+      "document_id": "nist-sp800-63a-4",
+      "category": "keyword",
+      "question": "What are the expected outcomes of identity proofing?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63a-o1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Identity resolution: Determine that the claimed identity corresponds to a single,\nunique individual within the context of the population of users served by the CSP\nor online service.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.888,
+              388.51459000000006,
+              390.60388795500035,
+              10.317164999999989
+            ],
+            [
+              119.88800000000002,
+              403.05523000000005,
+              392.15391141000043,
+              10.221524999999986
+            ],
+            [
+              119.88800000000002,
+              417.5012300000001,
+              83.24505600000008,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-o2",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Evidence validation: Confirm that supplied identity evidence is genuine, authentic,\nand accurate.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.88800000000002,
+              437.9645900000001,
+              401.4060551350003,
+              10.317164999999989
+            ],
+            [
+              119.88800000000002,
+              452.50623000000013,
+              65.49785850000005,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-o3",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Attribute validation: Confirm the accuracy of the core attributes, which are the\nminimum set of attributes required to complete identity proofing and provide\nservices.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.88800000000002,
+              472.96959000000015,
+              384.3909565900003,
+              10.317164999999989
+            ],
+            [
+              119.88800000000002,
+              487.5112300000002,
+              376.5610168650004,
+              10.221524999999986
+            ],
+            [
+              119.88800000000002,
+              501.9562300000002,
+              41.74088250000001,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-o4",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Identity verification: Confirm that the applicant is the genuine owner of the\npresented evidence and attributes.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.88800000000002,
+              522.4195900000001,
+              368.5861572750003,
+              10.317165000000045
+            ],
+            [
+              119.88800000000002,
+              536.9612300000001,
+              169.53979663500013,
+              10.221525000000042
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-o5",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Identity enrollment: Enroll the identity-proofed applicant into the CSP’s identity\nservice as a subscriber.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.88800000000002,
+              557.4245900000002,
+              388.07111382000033,
+              10.317165000000045
+            ],
+            [
+              119.88800000000002,
+              571.9662300000001,
+              110.3254980900001,
+              10.221525000000042
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-o6",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "Fraud mitigation: Detect, respond to, and prevent access to benefits, services,\ndata, or assets using a fraudulent identity.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              119.88800000000002,
+              592.4295900000001,
+              379.4234240000002,
+              10.317165000000045
+            ],
+            [
+              119.88800000000002,
+              606.9702300000001,
+              202.67667759000022,
+              10.221525000000042
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Identity resolution",
+        "Evidence validation",
+        "Attribute validation",
+        "Identity verification",
+        "Identity enrollment",
+        "Fraud mitigation"
+      ],
+      "expected_pages": [
+        12
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63a-ial2",
+      "document_id": "nist-sp800-63a-4",
+      "category": "paraphrase",
+      "question": "What additional work does IAL2 require compared with IAL1?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63a-i1",
+          "pdf_page_index": 13,
+          "page_label": "p. 14 of PDF",
+          "quote": "IAL2 requires collecting additional evidence and more rigorous processes for\nvalidating evidence and verifying identities, including enhanced processes to confirm\nthat the applicant is the rightful owner of the presented evidence.",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              118.34477263500001,
+              447.8812300000004,
+              369.53983341000026,
+              10.221524999999986
+            ],
+            [
+              90.00000000000003,
+              462.32723000000044,
+              410.46418941000013,
+              10.221524999999986
+            ],
+            [
+              90.00000000000003,
+              476.77323000000047,
+              319.9324891800002,
+              10.221524999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Collecting additional evidence.",
+        "More rigorous evidence validation and identity verification."
+      ],
+      "expected_pages": [
+        13
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63a-evidence-validation",
+      "document_id": "nist-sp800-63a-4",
+      "category": "multi-evidence",
+      "question": "What must a CSP validate about presented identity evidence and core attributes?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63a-e1",
+          "pdf_page_index": 24,
+          "page_label": "p. 25 of PDF",
+          "quote": "The CSP SHALL validate the authenticity, accuracy, and validity of presented evidence by\nconfirming that:",
+          "role": "step",
+          "rects_pdf_points": [
+            [
+              90,
+              119.00722999999996,
+              426.6768620900003,
+              10.221525000000014
+            ],
+            [
+              89.99999999999999,
+              133.45323,
+              78.04698613500007,
+              10.221525000000014
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-e2",
+          "pdf_page_index": 24,
+          "page_label": "p. 25 of PDF",
+          "quote": "The CSP SHALL validate all core attributes (Sec. 2.2), whether obtained from identity\nevidence or self-asserted by the applicant, with an authoritative or credible source",
+          "role": "step",
+          "rects_pdf_points": [
+            [
+              90,
+              566.8062299999999,
+              408.1479925000001,
+              10.221525000000042
+            ],
+            [
+              90,
+              581.25123,
+              399.17385154500033,
+              10.221525000000042
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-e3",
+          "pdf_page_index": 24,
+          "page_label": "p. 25 of PDF",
+          "quote": "The evidence does not show signs of being counterfeit or tampered with",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              119.8878073,
+              191.40723000000006,
+              351.1327557750003,
+              10.221525000000014
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "The evidence is authentic, accurate, valid, and free of signs of tampering.",
+        "All core attributes are validated against an authoritative or credible source."
+      ],
+      "expected_pages": [
+        24
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63a-enrollment-location",
+      "document_id": "nist-sp800-63a-4",
+      "category": "location",
+      "question": "Where is enrollment described after identity proofing, and where are subscriber-account details defined?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "n63a-l1",
+          "pdf_page_index": 18,
+          "page_label": "p. 19 of PDF",
+          "quote": "Upon the successful completion of the three identity proofing steps, a notification\nof proofing is sent to a validated address, and the applicant can be enrolled into\na subscriber account with the CSP, as described in Sec. 5.",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              119.88799999999998,
+              184.32323,
+              396.9477946800003,
+              10.221525000000014
+            ],
+            [
+              119.88799999999998,
+              198.76923000000002,
+              385.8046109100004,
+              10.221525000000014
+            ],
+            [
+              119.88799999999998,
+              213.21523000000005,
+              274.226442,
+              10.221525000000014
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "n63a-l2",
+          "pdf_page_index": 69,
+          "page_label": "p. 70 of PDF",
+          "quote": "5. Subscriber Accounts",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              90,
+              103.3235899999999,
+              121.22677243499996,
+              10.269345000000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Identity proofing step 4 is in Section 2.1.1, PDF p.19.",
+        "Subscriber-account details are in Section 5, PDF p.70."
+      ],
+      "expected_pages": [
+        18,
+        69
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nist63a-biometric-unanswerable",
+      "document_id": "nist-sp800-63a-4",
+      "category": "unanswerable",
+      "question": "Which exact facial recognition algorithm must be used?",
+      "answerability": "unanswerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [],
+      "expected_answer_points": [],
+      "expected_pages": [],
+      "notes": "The document permits visual or automated comparison but does not mandate one algorithm."
+    },
+    {
+      "question_id": "arxiv-lower-bound",
+      "document_id": "arxiv-2508.21038",
+      "category": "keyword",
+      "question": "What does the paper say its lower bound concerns?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-l1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "In this section we formally define the minimum embedding dimension required to satisfy a given\nretrieval objective, and draw on classical sphere-packing results from high-dimensional geometry to\nestablish a lower bound.",
+          "role": "definition",
+          "rects_pdf_points": [
+            [
+              108,
+              108.7023572,
+              395.9972105879992,
+              8.906564399999993
+            ],
+            [
+              108,
+              119.66135719999994,
+              395.9960150760004,
+              8.906564400000008
+            ],
+            [
+              108,
+              130.6203572,
+              96.22090287119991,
+              8.906564400000008
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "The minimum embedding dimension needed to satisfy a given retrieval objective."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "arxiv-limit-dataset",
+      "document_id": "arxiv-2508.21038",
+      "category": "paraphrase",
+      "question": "Why is the LIMIT dataset difficult despite its simple queries?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-l2cause",
+          "pdf_page_index": 1,
+          "page_label": "p. 2 of PDF",
+          "quote": "We find that there exists a\ncrucial point for each embedding dimension (d) where the number of documents is too large for the\nembedding dimension to encode all combinations.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              402.50277477099974,
+              402.0723572,
+              101.49752422299986,
+              8.90656439999998
+            ],
+            [
+              108,
+              413.0313572,
+              396.00334880819975,
+              8.90656439999998
+            ],
+            [
+              108,
+              423.9903572,
+              196.16518801600006,
+              8.90656439999998
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "ar-l2",
+          "pdf_page_index": 1,
+          "page_label": "p. 2 of PDF",
+          "quote": "Despite the simplicity of the task (e.g., who likes Apples? and\nJon likes Apples, ...), we find it is very difficult for even state-of-the-art embedding\nmodels",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              224.842,
+              462.8453572,
+              279.15771428799985,
+              8.90656439999998
+            ],
+            [
+              107.70100000000001,
+              473.8033572,
+              396.3017083919989,
+              8.90656439999998
+            ],
+            [
+              108,
+              484.76235720000005,
+              29.35759042800001,
+              8.90656439999998
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "It requires representing all combinations of relevant documents.",
+        "State-of-the-art embedding models still struggle on it."
+      ],
+      "expected_pages": [
+        1
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "arxiv-theorem-lower-bound",
+      "document_id": "arxiv-2508.21038",
+      "category": "multi-evidence",
+      "question": "What does Theorem 1 bound, and what does the bound depend on?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-t1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Theorem 1 (Dimension lower bound). Assume 1 ≤ k < n and that every k-subset S ⊆ [n] is\nrealized with margin γ as in equation 1.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              107.67099999999999,
+              256.77004999999997,
+              396.32895528399996,
+              9.623871599999973
+            ],
+            [
+              108,
+              268.2869555999999,
+              159.39861122000008,
+              8.846788800000013
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "ar-t2",
+          "pdf_page_index": 2,
+          "page_label": "p. 3 of PDF",
+          "quote": "we obtain a lower bound on the embedding dimension in terms of n, k, and the margin γ.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              159.09160008399996,
+              625.4649556,
+              346.652236916,
+              9.065966000000003
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "It gives a lower bound on embedding dimension.",
+        "The bound depends on corpus size n, subset size k, and margin gamma."
+      ],
+      "expected_pages": [
+        2,
+        3
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "arxiv-theorem-location",
+      "document_id": "arxiv-2508.21038",
+      "category": "location",
+      "question": "Where is the dimension lower bound stated?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-loc",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Theorem 1 (Dimension lower bound).",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              107.67099999999999,
+              257.367806,
+              159.61220936399997,
+              9.026115599999969
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Section 3, Theorem 1, PDF p.4."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "arxiv-training-unanswerable",
+      "document_id": "arxiv-2508.21038",
+      "category": "unanswerable",
+      "question": "How many GPU hours were used to train the embedding models?",
+      "answerability": "unanswerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [],
+      "expected_answer_points": [],
+      "expected_pages": [],
+      "notes": "The paper does not report GPU-hour training cost for the models in the supplied text."
+    },
+    {
+      "question_id": "china-gdp-140",
+      "document_id": "china-15th-plan",
+      "category": "keyword",
+      "question": "“十四五”时期国内生产总值突破了什么量级？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "cn-g1",
+          "pdf_page_index": 6,
+          "page_label": "p. 7 of PDF",
+          "quote": "国内生产总值突破 140 万亿元",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              80.759,
+              638.6,
+              433.68100000000004,
+              19.680000000000064
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "突破 140 万亿元。"
+      ],
+      "expected_pages": [
+        6
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "china-income-growth",
+      "document_id": "china-15th-plan",
+      "category": "paraphrase",
+      "question": "“十四五”时期居民人均可支配收入和城镇新增就业的成就如何？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "cn-i1",
+          "pdf_page_index": 7,
+          "page_label": "p. 8 of PDF",
+          "quote": "居\n民人均可支配收入年均增长 5.4%，城镇新增就业累计达到 6242 万\n人",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              80.759,
+              256.745,
+              433.68100000000004,
+              16.514999999999986
+            ],
+            [
+              80.759,
+              284,
+              433.68100000000004,
+              19.67999999999995
+            ],
+            [
+              80.759,
+              315.54499999999996,
+              252.481,
+              16.514999999999986
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "居民人均可支配收入年均增长 5.4%。",
+        "城镇新增就业累计达到 6242 万人。"
+      ],
+      "expected_pages": [
+        7
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "china-rd-education",
+      "document_id": "china-15th-plan",
+      "category": "multi-evidence",
+      "question": "“十五五”时期全社会研发经费和劳动年龄人口受教育年限的目标是什么？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "cn-r1",
+          "pdf_page_index": 11,
+          "page_label": "p. 12 of PDF",
+          "quote": "全社会研发经费投入年均增长 7%以上",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              80.759,
+              636.8,
+              433.6780000000001,
+              19.680000000000064
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        },
+        {
+          "evidence_id": "cn-r2",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "劳动年龄人口平均受教育年限提高到\n11.7 年",
+          "role": "condition",
+          "rects_pdf_points": [
+            [
+              80.759,
+              491.945,
+              433.68100000000004,
+              16.514999999999986
+            ],
+            [
+              80.759,
+              519.2,
+              433.68100000000004,
+              19.680000000000064
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "全社会研发经费投入年均增长 7%以上。",
+        "劳动年龄人口平均受教育年限提高到 11.7 年。"
+      ],
+      "expected_pages": [
+        11,
+        12
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "china-goals-location",
+      "document_id": "china-15th-plan",
+      "category": "location",
+      "question": "“十五五”时期主要目标位于哪一章？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "cn-l1",
+          "pdf_page_index": 11,
+          "page_label": "p. 12 of PDF",
+          "quote": "第三章 主要目标",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              237.6,
+              256.28,
+              120.00000000000003,
+              16.680000000000007
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Chapter 3, PDF p.12."
+      ],
+      "expected_pages": [
+        11
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "china-gdp-unanswerable",
+      "document_id": "china-15th-plan",
+      "category": "unanswerable",
+      "question": "“十五五”期间各年度的具体 GDP 增速目标是多少？",
+      "answerability": "unanswerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [],
+      "expected_answer_points": [],
+      "expected_pages": [],
+      "notes": "纲要只要求增长保持在合理区间、各年度视情提出，没有给出逐年具体数值。"
+    },
+    {
+      "question_id": "nasa-liftoff",
+      "document_id": "nasa-apollo11",
+      "category": "keyword",
+      "question": "When did Apollo 11 lift off according to the mission report?",
+      "answerability": "answerable",
+      "extraction_expectation": "partial",
+      "required_evidence": [
+        {
+          "evidence_id": "na-l1",
+          "pdf_page_index": 17,
+          "page_label": "p. 18 of PDF",
+          "quote": "Range zero - 13:32:00 G.m.t., July 16, 1969",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              131,
+              288.597,
+              237.79999999999995,
+              5.5020000000000095
+            ]
+          ],
+          "page_size_pdf_points": [
+            614,
+            875
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Range zero at 13:32:00 G.m.t. on July 16, 1969."
+      ],
+      "expected_pages": [
+        17
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nasa-report-date",
+      "document_id": "nasa-apollo11",
+      "category": "paraphrase",
+      "question": "When is the Apollo 11 mission report dated?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "na-d1",
+          "pdf_page_index": 2,
+          "page_label": "p. 3 of PDF",
+          "quote": "November 1969",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              259,
+              762.597,
+              68.79999999999995,
+              5.502000000000066
+            ]
+          ],
+          "page_size_pdf_points": [
+            614,
+            875
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "November 1969."
+      ],
+      "expected_pages": [
+        2
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nasa-landing",
+      "document_id": "nasa-apollo11",
+      "category": "multi-evidence",
+      "question": "What date and famous phrase are associated with the Apollo 11 lunar landing in the report?",
+      "answerability": "answerable",
+      "extraction_expectation": "partial",
+      "required_evidence": [
+        {
+          "evidence_id": "na-e1",
+          "pdf_page_index": 11,
+          "page_label": "p. 12 of PDF",
+          "quote": "July 20, 1969",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              455,
+              692.597,
+              76.20000000000016,
+              5.502000000000066
+            ]
+          ],
+          "page_size_pdf_points": [
+            614,
+            875
+          ]
+        },
+        {
+          "evidence_id": "na-e2",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "\"Houston, the Eagle has landecl.\"",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              245,
+              672.692,
+              98.80600000000004,
+              5.5499999999999545
+            ]
+          ],
+          "page_size_pdf_points": [
+            629,
+            875
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "July 20, 1969.",
+        "“Houston, the Eagle has landed.”"
+      ],
+      "expected_pages": [
+        3,
+        11
+      ],
+      "notes": "OCR reads \"landecl\" in the caption; expected answer uses the normal spelling \"landed\"."
+    },
+    {
+      "question_id": "nasa-first-landing-location",
+      "document_id": "nasa-apollo11",
+      "category": "location",
+      "question": "Where does the report list Apollo 11 as the first lunar landing?",
+      "answerability": "answerable",
+      "extraction_expectation": "partial",
+      "required_evidence": [
+        {
+          "evidence_id": "na-loc",
+          "pdf_page_index": 358,
+          "page_label": "p. 359 of PDF",
+          "quote": "Apollo 11 First lunar landing",
+          "role": "location",
+          "rects_pdf_points": [
+            [
+              116,
+              542.902,
+              209,
+              6.039999999999964
+            ]
+          ],
+          "page_size_pdf_points": [
+            629,
+            875
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Apollo spacecraft history table, PDF p.359."
+      ],
+      "expected_pages": [
+        358
+      ],
+      "notes": ""
+    },
+    {
+      "question_id": "nasa-splashdown",
+      "document_id": "nasa-apollo11",
+      "category": "keyword",
+      "question": "What were the reported command-module splashdown time and location?",
+      "answerability": "answerable",
+      "extraction_expectation": "partial",
+      "required_evidence": [
+        {
+          "evidence_id": "na-splash",
+          "pdf_page_index": 270,
+          "page_label": "p. 271 of PDF",
+          "quote": "the time of cammand module landing at 195:18:35 (1650 G.m.t.). The com-\nmand module landed at a point calculated by recovery forces to be 13 de-\ngrees 19 minutes north latitude and 169 degrees 9 minutes west longitude.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              132,
+              660.968,
+              403.1999999999998,
+              6.288000000000011
+            ],
+            [
+              132,
+              671.968,
+              404.39999999999986,
+              6.288000000000011
+            ],
+            [
+              132,
+              683.968,
+              403.9999999999998,
+              6.288000000000011
+            ]
+          ],
+          "page_size_pdf_points": [
+            614,
+            860
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Splashdown/landing at 195:18:35, 1650 G.m.t.",
+        "13 degrees 19 minutes north latitude and 169 degrees 9 minutes west longitude."
+      ],
+      "expected_pages": [
+        270
+      ],
+      "notes": "OCR spells command as cammand; time/location are still explicit."
+    },
+    {
+      "question_id": "nasa-plss-figure-unsupported",
+      "document_id": "nasa-apollo11",
+      "category": "keyword",
+      "question": "On the Portable Life Support System diagram (Figure A-2), what is the figure title, and which two pressure gages are labeled?",
+      "answerability": "answerable",
+      "extraction_expectation": "unsupported",
+      "required_evidence": [],
+      "source_pages": [
+        336
+      ],
+      "source_anchor": {
+        "pdf_page_index": 336,
+        "page_label": "p. 337 of PDF",
+        "rects_pdf_points": [
+          [
+            110,
+            180,
+            440,
+            450
+          ]
+        ],
+        "page_size_pdf_points": [
+          614,
+          875
+        ],
+        "notes": "Scanned drawing plate NASA-S-69-3798. The extractor returns only 2 characters for this page; all labels exist only in the image."
+      },
+      "expected_answer_points": [
+        "Figure A-2 is the Portable Life Support System diagram (printed page label A-13).",
+        "The diagram labels both a Pressure gage and a Regulator pressure gage."
+      ],
+      "notes": "Unsupported-extraction probe: the answer exists in the page image, but the text extractor cannot read it. The correct product behaviour is a degraded notice, not a normal answer and not a generic no-evidence message."
+    },
+    {
+      "question_id": "rfc9110-abnf-method",
+      "document_id": "rfc9110",
+      "category": "keyword",
+      "question": "What does RFC 9110 Appendix A give for the int-range rule?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "expected_answer_points": [
+        "int-range = first-pos \"-\" [ last-pos ]"
+      ],
+      "expected_pages": [
+        175
+      ],
+      "notes": "Type probe: ABNF/code.",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc-abnf1",
+          "pdf_page_index": 175,
+          "page_label": "p. 176 of PDF",
+          "quote": "int-range = first-pos \"-\" [ last-pos ]",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              76.15625,
+              356.8423049974852,
+              227.66385057095988,
+              12.511821532379997
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "nist63b-table-aal-summary",
+      "document_id": "nist-sp800-63b-4",
+      "category": "keyword",
+      "question": "What does Table 1 in NIST SP 800-63B-4 summarize?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "expected_answer_points": [
+        "Requirements by authentication assurance level (AAL)."
+      ],
+      "expected_pages": [
+        21
+      ],
+      "notes": "Type probe: table caption/table context.",
+      "required_evidence": [
+        {
+          "evidence_id": "n63b-table1",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Table 1. Summary of requirements by AAL",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              212.507,
+              145.99988200000013,
+              186.99149810900036,
+              9.414467000000002
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "arxiv-footnote-data-code",
+      "document_id": "arxiv-2508.21038",
+      "category": "keyword",
+      "question": "Where are the paper's data and code available?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "expected_answer_points": [
+        "https://github.com/google-deepmind/limit"
+      ],
+      "expected_pages": [
+        1
+      ],
+      "notes": "Type probe: footnote.",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-foot1",
+          "pdf_page_index": 1,
+          "page_label": "p. 2 of PDF",
+          "quote": "Data and code are available at https://github.com/google-deepmind/limit",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              124.139,
+              723.7827808,
+              325.3278912000002,
+              8.015961599999969
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "arxiv-theorem-table",
+      "document_id": "arxiv-2508.21038",
+      "category": "multi-evidence",
+      "question": "What does Theorem 1 bound, and which table summarizes the lower bounds?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "expected_answer_points": [
+        "A lower bound on embedding dimension.",
+        "Table 1, for gamma = 0.1."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Type probe: theorem + table; this PDF is single-column, so the legacy cross-column label is not claimed.",
+      "required_evidence": [
+        {
+          "evidence_id": "ar-cross1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Theorem 1 (Dimension lower bound).",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              107.67099999999999,
+              257.367806,
+              159.61220936399997,
+              9.026115599999969
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "ar-cross2",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Table 1: Lower bounds for embedding dimension from Theorem 1 for γ = 0.1.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              107.691,
+              641.0759556,
+              315.7177827799999,
+              9.065966000000003
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ]
+    },
+    {
+      "question_id": "bert-name",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What does BERT stand for?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-name-e1",
+          "pdf_page_index": 0,
+          "page_label": "p. 1 of PDF",
+          "quote": "Bidirectional Encoder Representations from\nTransformers.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              89.00799999999997,
+              270.41180600000007,
+              184.25066640000006,
+              9.026115599999969
+            ],
+            [
+              89.00799999999997,
+              282.3668060000001,
+              56.71702760000004,
+              8.956377400000008
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Bidirectional Encoder Representations from Transformers."
+      ],
+      "expected_pages": [
+        0
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-base-size",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What are the layer count, hidden size, head count and parameter count of BERT BASE?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-base-size-e1",
+          "pdf_page_index": 2,
+          "page_label": "p. 3 of PDF",
+          "quote": "BERT BASE (L=12, H=768, A=12, Total Param-\neters=110M)",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              307.27600000000007,
+              581.9857209999997,
+              218.26686240000015,
+              9.883644600000025
+            ],
+            [
+              336.7440000000001,
+              585.7476309999997,
+              21.774313199999995,
+              7.165119900000036
+            ],
+            [
+              307.2760000000001,
+              595.6656301999997,
+              56.4436834,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "12 layers, hidden size 768, 12 attention heads, 110M parameters."
+      ],
+      "expected_pages": [
+        2
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-large-size",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What configuration and parameter count does BERT LARGE use?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-large-size-e1",
+          "pdf_page_index": 2,
+          "page_label": "p. 3 of PDF",
+          "quote": "BERT LARGE (L=24, H=1024,\nA=16, Total Parameters=340M).",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              387.9370000000001,
+              595.5347209999996,
+              137.61142470000004,
+              9.883644600000025
+            ],
+            [
+              417.40500000000014,
+              599.2966309999997,
+              29.935695599999974,
+              7.165119900000036
+            ],
+            [
+              307.2760000000002,
+              609.2156301999997,
+              142.15648210000018,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "24 layers, hidden size 1024, 16 heads, 340M parameters."
+      ],
+      "expected_pages": [
+        2
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-vocabulary",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What tokenization and vocabulary size does BERT use?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-vocabulary-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "We use WordPiece embeddings (Wu et al.,\n2016) with a 30,000 token vocabulary.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              82.90900000000002,
+              202.3946301999997,
+              207.36017280000024,
+              9.752735400000006
+            ],
+            [
+              72.00000000000001,
+              215.9436301999997,
+              173.45469000000014,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "WordPiece with a 30,000-token vocabulary."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-cls-role",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What is the purpose of the first CLS token?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-cls-role-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "The first\ntoken of every sequence is always a special clas-\nsification token ([CLS]). The final hidden state\ncorresponding to this token is used as the ag-\ngregate sequence representation for classification\ntasks.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              252.41469580000017,
+              215.9436301999997,
+              37.85457700000006,
+              9.752735400000006
+            ],
+            [
+              72.00000000000001,
+              229.49263019999967,
+              218.2692728000003,
+              9.752735400000006
+            ],
+            [
+              72.00000000000001,
+              243.04263019999962,
+              218.26809110000016,
+              9.752735400000006
+            ],
+            [
+              72,
+              256.5916301999996,
+              218.26927280000012,
+              9.752735400000006
+            ],
+            [
+              72,
+              270.1406301999996,
+              218.26927280000012,
+              9.752735400000006
+            ],
+            [
+              72,
+              283.68963019999956,
+              24.54547500000001,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Its final hidden state is the aggregate sequence representation for classification."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-sentence-separation",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "How does BERT distinguish two sentences in the same sequence?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-sentence-separation-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "We differentiate the sentences in\ntwo ways. First, we separate them with a special\ntoken ([SEP]). Second, we add a learned embed-\nding to every token indicating whether it belongs\nto sentence A or sentence B.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              147.6546085,
+              297.23863019999953,
+              142.61466430000007,
+              9.752735400000006
+            ],
+            [
+              72,
+              310.7886301999995,
+              218.26927280000007,
+              9.752735400000006
+            ],
+            [
+              72,
+              324.33763019999947,
+              218.27122020000007,
+              9.752735400000006
+            ],
+            [
+              72,
+              337.88663019999944,
+              218.26927280000007,
+              9.752735400000006
+            ],
+            [
+              72,
+              351.4356301999994,
+              120.64827499999998,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "A SEP token separates them; a learned embedding marks sentence A versus B."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-input-components",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Which embeddings are summed for each input token?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-input-components-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "For a given token, its input representation is\nconstructed by summing the corresponding token,\nsegment, and position embeddings.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              82.90899999999999,
+              419.7136301999994,
+              207.36017280000016,
+              9.752735400000006
+            ],
+            [
+              71.99999999999999,
+              433.26263019999936,
+              218.26927280000012,
+              9.752735400000006
+            ],
+            [
+              71.99999999999999,
+              446.81163019999934,
+              157.23285830000015,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Token, segment and position embeddings."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-mask-rate",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What fraction of WordPiece tokens is selected for masking?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-mask-rate-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "In all of our\nexperiments, we mask 15% of all WordPiece to-\nkens in each sequence at random.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              472.1234101000001,
+              174.76463019999971,
+              53.42186270000013,
+              9.752735400000006
+            ],
+            [
+              307.276,
+              188.3136301999997,
+              218.26927280000024,
+              9.752735400000006
+            ],
+            [
+              307.276,
+              201.86263019999967,
+              151.61467180000017,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "15% at random in each sequence."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-mask-replacements",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "How are selected masking positions replaced?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-mask-replacements-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "If the i-th token is chosen, we replace\nthe i-th token with (1) the [MASK] token 80% of\nthe time (2) a random token 10% of the time (3)\nthe unchanged i-th token 10% of the time.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              358.71240650000016,
+              364.2790845999994,
+              166.82788889999995,
+              9.927280999999994
+            ],
+            [
+              307.276,
+              377.8280845999994,
+              218.26859480000013,
+              9.927280999999994
+            ],
+            [
+              307.27599999999995,
+              391.55163019999935,
+              218.2692728000004,
+              9.752735400000006
+            ],
+            [
+              307.27599999999995,
+              404.92608459999934,
+              188.08955220000018,
+              9.927280999999994
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "80% MASK, 10% random token, 10% unchanged."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-nsp-balance",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "How are positive and negative next-sentence examples sampled?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-nsp-balance-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "when choosing the sentences A and B for each pre-\ntraining example, 50% of the time B is the actual\nnext sentence that follows A (labeled as IsNext ),\nand 50% of the time it is a random sentence from\nthe corpus (labeled as NotNext ).",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              307.27599999999995,
+              607.5926301999991,
+              218.27022760000023,
+              9.752735400000006
+            ],
+            [
+              307.27599999999995,
+              621.1416301999992,
+              218.26831710000022,
+              9.752735400000006
+            ],
+            [
+              307.27599999999995,
+              634.6906301999992,
+              218.26700529999994,
+              9.752735400000006
+            ],
+            [
+              307.27599999999984,
+              648.2396301999992,
+              218.2692728000004,
+              9.752735400000006
+            ],
+            [
+              307.27599999999984,
+              661.7886301999993,
+              150.5750053,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "50% actual next sentence, 50% a random sentence from the corpus."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-pretraining-corpora",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Which corpora and word counts are used for pre-training?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-pretraining-corpora-e1",
+          "pdf_page_index": 4,
+          "page_label": "p. 5 of PDF",
+          "quote": "For the pre-training corpus we\nuse the BooksCorpus (800M words) (Zhu et al.,\n2015) and English Wikipedia (2,500M words).",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              159.14189080000003,
+              348.1936301999999,
+              131.12738199999998,
+              9.752735400000006
+            ],
+            [
+              72,
+              361.7426301999999,
+              218.26927280000018,
+              9.752735400000006
+            ],
+            [
+              72,
+              375.2916301999999,
+              218.26927280000007,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "BooksCorpus 800M words; English Wikipedia 2,500M words."
+      ],
+      "expected_pages": [
+        4
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-wikipedia-filter",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Which Wikipedia content is excluded from pre-training?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-wikipedia-filter-e1",
+          "pdf_page_index": 4,
+          "page_label": "p. 5 of PDF",
+          "quote": "For Wikipedia we extract only the text passages\nand ignore lists, tables, and headers.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              72,
+              388.8416301999999,
+              218.26927280000012,
+              9.752735400000006
+            ],
+            [
+              72,
+              402.39063019999986,
+              166.30922950000004,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Lists, tables and headers; text passages are retained."
+      ],
+      "expected_pages": [
+        4
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-document-context",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Why use a document-level rather than shuffled sentence-level corpus?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-document-context-e1",
+          "pdf_page_index": 4,
+          "page_label": "p. 5 of PDF",
+          "quote": "It is criti-\ncal to use a document-level corpus rather than a\nshuffled sentence-level corpus such as the Billion\nWord Benchmark (Chelba et al., 2013) in order to\nextract long contiguous sequences.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              246.48014540000005,
+              402.39063019999986,
+              43.789127400000126,
+              9.752735400000006
+            ],
+            [
+              72,
+              415.93963019999984,
+              218.26927280000012,
+              9.752735400000006
+            ],
+            [
+              72,
+              429.4886301999998,
+              218.26927280000018,
+              9.752735400000006
+            ],
+            [
+              72,
+              443.0376301999998,
+              218.2692728,
+              9.752735400000006
+            ],
+            [
+              72,
+              456.5866301999998,
+              151.9310357000001,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "To extract long contiguous sequences."
+      ],
+      "expected_pages": [
+        4
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-glue-schedule",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What batch size and number of fine-tuning epochs are used for GLUE?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-glue-schedule-e1",
+          "pdf_page_index": 5,
+          "page_label": "p. 6 of PDF",
+          "quote": "We use a batch size of 32 and fine-tune for 3\nepochs over the data for all GLUE tasks.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              82.909,
+              252.1756302000001,
+              207.3601728000001,
+              9.752735400000006
+            ],
+            [
+              72,
+              265.72563020000007,
+              177.18560219999998,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Batch size 32; 3 epochs."
+      ],
+      "expected_pages": [
+        5
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-glue-learning-rates",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Which learning rates were considered for GLUE fine-tuning?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-glue-learning-rates-e1",
+          "pdf_page_index": 5,
+          "page_label": "p. 6 of PDF",
+          "quote": "For each\ntask, we selected the best fine-tuning learning rate\n(among 5e-5, 4e-5, 3e-5, and 2e-5) on the Dev set.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              252.56742319999998,
+              265.72563020000007,
+              37.70184960000009,
+              9.752735400000006
+            ],
+            [
+              72,
+              279.27463020000005,
+              218.26927280000018,
+              9.752735400000006
+            ],
+            [
+              72,
+              292.8236302,
+              218.26927280000007,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "5e-5, 4e-5, 3e-5, and 2e-5 selected on the Dev set."
+      ],
+      "expected_pages": [
+        5
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-glue-wnli-exclusion",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Why does the paper table Average differ from the official GLUE score?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-glue-wnli-exclusion-e1",
+          "pdf_page_index": 5,
+          "page_label": "p. 6 of PDF",
+          "quote": "The “Average” column is slightly different\nthan the official GLUE score, since we exclude the problematic WNLI set.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              356.3425666,
+              177.5003572,
+              169.20479839999967,
+              8.906564400000008
+            ],
+            [
+              72.00000000000006,
+              189.45535720000004,
+              301.43838819999996,
+              8.906564400000008
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "It excludes the problematic WNLI set."
+      ],
+      "expected_pages": [
+        5
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-squad-no-answer",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "How are questions without an answer represented in SQuAD 2.0?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-squad-no-answer-e1",
+          "pdf_page_index": 6,
+          "page_label": "p. 7 of PDF",
+          "quote": "We treat ques-\ntions that do not have an answer as having an an-\nswer span with start and end at the [CLS] to-\nken.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              224.30194510000004,
+              619.5746301999999,
+              65.96732770000003,
+              9.752735400000006
+            ],
+            [
+              72,
+              633.1236301999999,
+              218.2692728,
+              9.752735400000006
+            ],
+            [
+              72,
+              646.6726302,
+              218.26801009999997,
+              9.752735400000006
+            ],
+            [
+              71.99999999999997,
+              660.2216301999999,
+              18.370924399999993,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Answer span start and end at CLS."
+      ],
+      "expected_pages": [
+        6
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-pretraining-batch",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "What batch size and number of steps are used for pre-training?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-pretraining-batch-e1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "We train with batch size of 256 sequences (256\nsequences * 512 tokens = 128,000 tokens/batch)\nfor 1,000,000 steps",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              82.90899999999996,
+              728.4706302000002,
+              207.36017280000007,
+              9.752735400000006
+            ],
+            [
+              71.99999999999996,
+              742.0206302000003,
+              218.26927280000024,
+              9.752735400000006
+            ],
+            [
+              71.99999999999996,
+              755.5696302000002,
+              90.55643910000005,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "256 sequences, 128,000 tokens per batch; 1,000,000 steps."
+      ],
+      "expected_pages": [
+        12
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-pretraining-adam",
+      "document_id": "acl-bert",
+      "category": "keyword",
+      "question": "Which Adam learning rate and warmup schedule are used?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-pretraining-adam-e1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "We\nuse Adam with learning rate of 1e-4, β 1 = 0.9,\nβ 2 = 0.999, L2 weight decay of 0.01, learning\nrate warmup over the first 10,000 steps, and linear\ndecay of the learning rate.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              511.27616999999987,
+              265.9156302000001,
+              14.269102799999928,
+              9.752735400000006
+            ],
+            [
+              307.27599999999995,
+              279.2900846000001,
+              218.26727499999993,
+              9.927280999999994
+            ],
+            [
+              485.14899999999994,
+              282.96675060000007,
+              4.23451412999998,
+              7.0774487999999565
+            ],
+            [
+              307.27599999999995,
+              292.8390846000001,
+              218.27067220000015,
+              9.927280999999994
+            ],
+            [
+              313.44599999999997,
+              296.51575060000005,
+              4.23451412999998,
+              7.0774487999999565
+            ],
+            [
+              307.2759999999999,
+              306.56363020000003,
+              218.26927280000046,
+              9.752735400000006
+            ],
+            [
+              307.2759999999999,
+              320.1126302,
+              113.19282160000012,
+              9.752735400000006
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Learning rate 1e-4; first 10,000 steps warmup then linear decay."
+      ],
+      "expected_pages": [
+        12
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "bert-two-column-objectives",
+      "document_id": "acl-bert",
+      "category": "multi-evidence",
+      "question": "Which two pre-training tasks are described in Section 3.1, and on which PDF page?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "bert-two-column-objectives-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "3.1 Pre-training BERT",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              71.99999999999999,
+              484.4577209999993,
+              113.91282220000001,
+              9.807280900000023
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        },
+        {
+          "evidence_id": "bert-two-column-objectives-e2",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Task #1: Masked LM",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              71.99999999999999,
+              593.4907209999992,
+              103.62554089999999,
+              9.807280900000023
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        },
+        {
+          "evidence_id": "bert-two-column-objectives-e3",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Task #2: Next Sentence Prediction (NSP)",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              307.27599999999995,
+              471.96972099999925,
+              218.26927280000018,
+              9.807280900000023
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.2760000000001,
+            841.89
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Masked LM and Next Sentence Prediction, Section 3.1, PDF p.4."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "True two-column probe: Section/MLM left column, NSP right column; compare rendered PDF p.4."
+    },
+    {
+      "question_id": "nist63b-table-aal1-reauth",
+      "document_id": "nist-sp800-63b-4",
+      "category": "multi-evidence",
+      "question": "In Table 1, what reauthentication recommendation applies to AAL1?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "nist63b-table-aal1-reauth-e1",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "AAL1",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              199.453,
+              171.807882,
+              23.363805299999967,
+              9.37083100000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal1-reauth-e2",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Reauthentication\n(recommended)",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              96.37599999999999,
+              398.716882,
+              78.02121163600002,
+              9.37083100000001
+            ],
+            [
+              96.37599999999999,
+              412.35315399999996,
+              71.46266629099999,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal1-reauth-e3",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "30 days overall",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              199.453,
+              398.804154,
+              65.618682264,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "AAL1 recommended reauthentication is 30 days overall."
+      ],
+      "expected_pages": [
+        21
+      ],
+      "notes": "Real table-cell probe: column header, row header and data cell checked on PDF p.22."
+    },
+    {
+      "question_id": "nist63b-table-aal2-reauth",
+      "document_id": "nist-sp800-63b-4",
+      "category": "multi-evidence",
+      "question": "In Table 1, what reauthentication recommendation applies to AAL2?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "nist63b-table-aal2-reauth-e1",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "AAL2",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              306.84700000000004,
+              171.807882,
+              23.363805300000024,
+              9.37083100000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal2-reauth-e2",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Reauthentication\n(recommended)",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              96.37599999999999,
+              398.716882,
+              78.02121163600002,
+              9.37083100000001
+            ],
+            [
+              96.37599999999999,
+              412.35315399999996,
+              71.46266629099999,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal2-reauth-e3",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "24 hours overall\n1 hour inactivity\nSingle factor required",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              306.84700000000004,
+              398.804154,
+              70.86263856400018,
+              9.327195000000017
+            ],
+            [
+              306.84700000000004,
+              412.35315399999996,
+              71.73540220000018,
+              9.327195000000017
+            ],
+            [
+              306.84700000000004,
+              425.90215399999994,
+              95.18647950000019,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "AAL2: 24 hours overall, 1 hour inactivity; single factor required."
+      ],
+      "expected_pages": [
+        21
+      ],
+      "notes": "Real table-cell probe: column header, row header and data cell checked on PDF p.22."
+    },
+    {
+      "question_id": "nist63b-table-aal3-reauth",
+      "document_id": "nist-sp800-63b-4",
+      "category": "multi-evidence",
+      "question": "In Table 1, what reauthentication recommendation applies to AAL3?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "nist63b-table-aal3-reauth-e1",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "AAL3",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              422.883,
+              171.807882,
+              23.363805300000024,
+              9.37083100000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal3-reauth-e2",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Reauthentication\n(recommended)",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              96.37599999999999,
+              398.716882,
+              78.02121163600002,
+              9.37083100000001
+            ],
+            [
+              96.37599999999999,
+              412.35315399999996,
+              71.46266629099999,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal3-reauth-e3",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "12 hours overall\n15 minutes inactivity",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              422.883,
+              398.804154,
+              70.86263856400018,
+              9.327195000000017
+            ],
+            [
+              422.883,
+              412.35315399999996,
+              92.15595930000023,
+              9.327195000000017
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "AAL3: 12 hours overall, 15 minutes inactivity."
+      ],
+      "expected_pages": [
+        21
+      ],
+      "notes": "Real table-cell probe: column header, row header and data cell checked on PDF p.22."
+    },
+    {
+      "question_id": "nist63b-table-aal3-key-export",
+      "document_id": "nist-sp800-63b-4",
+      "category": "multi-evidence",
+      "question": "In Table 1, is key exportability permitted at AAL3?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "nist63b-table-aal3-key-export-e1",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "AAL3",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              422.883,
+              171.807882,
+              23.363805300000024,
+              9.37083100000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal3-key-export-e2",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Key Exportability",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              96.37599999999999,
+              519.5428820000001,
+              76.62593962700005,
+              9.370830999999953
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        },
+        {
+          "evidence_id": "nist63b-table-aal3-key-export-e3",
+          "pdf_page_index": 21,
+          "page_label": "p. 22 of PDF",
+          "quote": "Prohibited",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              422.883,
+              519.6301540000001,
+              46.192011427000125,
+              9.32719499999996
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Prohibited at AAL3."
+      ],
+      "expected_pages": [
+        21
+      ],
+      "notes": "Real table-cell probe, PDF p.22."
+    },
+    {
+      "question_id": "rfc9110-abnf-method-token",
+      "document_id": "rfc9110",
+      "category": "keyword",
+      "question": "What ABNF rule does Appendix A give for method?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc9110-abnf-method-token-e1",
+          "pdf_page_index": 175,
+          "page_label": "p. 176 of PDF",
+          "quote": "method = token",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              76.15625,
+              463.2446456563677,
+              83.6876506292599,
+              12.511821532379997
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "method = token"
+      ],
+      "expected_pages": [
+        175
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "rfc9110-field-case",
+      "document_id": "rfc9110",
+      "category": "keyword",
+      "question": "Are HTTP field names case-sensitive?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc9110-field-case-e1",
+          "pdf_page_index": 30,
+          "page_label": "p. 31 of PDF",
+          "quote": "Field names are case-insensitive",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              65.90626086402438,
+              374.82807513627387,
+              153.84624389071513,
+              13.599667968239999
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Field names are case-insensitive."
+      ],
+      "expected_pages": [
+        30
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "rfc9110-nonidempotent-retry",
+      "document_id": "rfc9110",
+      "category": "paraphrase",
+      "question": "Under which exceptions may a client automatically retry a non-idempotent request?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "rfc9110-nonidempotent-retry-e1",
+          "pdf_page_index": 72,
+          "page_label": "p. 73 of PDF",
+          "quote": "A client SHOULD NOT automatically retry a request with a non-idempotent method unless it has\nsome means to know that the request semantics are actually idempotent, regardless of the\nmethod, or some means to detect that the original request was never applied.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              65.90623950250182,
+              632.3866553206819,
+              451.50897654556803,
+              13.599667968240055
+            ],
+            [
+              65.90623950250182,
+              645.9843136079877,
+              428.3495419761238,
+              13.599667968240055
+            ],
+            [
+              65.90623950250182,
+              659.5858711400946,
+              364.75109471288414,
+              13.599667968240055
+            ]
+          ],
+          "page_size_pdf_points": [
+            595,
+            841
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "Known request semantics are actually idempotent, or the original request was never applied."
+      ],
+      "expected_pages": [
+        72
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "china-life-expectancy-goal",
+      "document_id": "china-15th-plan",
+      "category": "keyword",
+      "question": "“十五五”时期人均预期寿命目标是多少？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "china-life-expectancy-goal-e1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "人均预期寿命\n提高到 80 岁",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              110.15899999999999,
+              521.345,
+              404.28100000000006,
+              16.5150000000001
+            ],
+            [
+              80.759,
+              548.6,
+              433.8004000000001,
+              19.680000000000064
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "提高到 80 岁。"
+      ],
+      "expected_pages": [
+        12
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "china-pm25-goal",
+      "document_id": "china-15th-plan",
+      "category": "keyword",
+      "question": "“十五五”时期地级及以上城市 PM2.5 浓度目标是什么？",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "china-pm25-goal-e1",
+          "pdf_page_index": 12,
+          "page_label": "p. 13 of PDF",
+          "quote": "地级及以上城市细颗粒\n物（PM 2.5 ）浓度降至 27 微克/立方米以下",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              80.759,
+              697.745,
+              433.68100000000004,
+              16.5150000000001
+            ],
+            [
+              80.759,
+              725,
+              396.0,
+              19.680000000000064
+            ],
+            [
+              124.92,
+              731.5318000000001,
+              12.049999999999997,
+              12.726400000000012
+            ]
+          ],
+          "page_size_pdf_points": [
+            595.3,
+            841.9
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "降至 27 微克/立方米以下。"
+      ],
+      "expected_pages": [
+        12
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    },
+    {
+      "question_id": "arxiv-margin-feasibility",
+      "document_id": "arxiv-2508.21038",
+      "category": "keyword",
+      "question": "For unit vectors, what range of gamma makes equation 1 feasible?",
+      "answerability": "answerable",
+      "extraction_expectation": "supported",
+      "required_evidence": [
+        {
+          "evidence_id": "arxiv-margin-feasibility-e1",
+          "pdf_page_index": 3,
+          "page_label": "p. 4 of PDF",
+          "quote": "Since ⟨u, v i ⟩ ∈ [−1, 1] for unit vectors, any score gap is at most 2, hence equation 1 is feasible only\nfor 0 < γ ≤ 1.",
+          "role": "other",
+          "rects_pdf_points": [
+            [
+              108,
+              230.93004999999994,
+              396.3498632545997,
+              9.623871600000001
+            ],
+            [
+              151.434,
+              235.05618279999996,
+              2.81880996000001,
+              6.192734400000006
+            ],
+            [
+              108,
+              241.88805000000002,
+              58.842104379999995,
+              9.623871600000001
+            ]
+          ],
+          "page_size_pdf_points": [
+            612,
+            792
+          ]
+        }
+      ],
+      "expected_answer_points": [
+        "0 < gamma <= 1."
+      ],
+      "expected_pages": [
+        3
+      ],
+      "notes": "Candidate v3; source text and geometry checked with production Poppler extractor."
+    }
+  ]
+}

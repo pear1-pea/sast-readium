@@ -57,7 +57,8 @@ struct PreparedChatPayload {
 class OllamaChatTask : public ChatTask {
 public:
     OllamaChatTask(QString model, QUrl endpoint, ChatRequest request,
-                   int firstByteTimeoutMs, int idleTimeoutMs, QObject* parent)
+                   int firstByteTimeoutMs, int idleTimeoutMs,
+                   OllamaSamplingOptions sampling, QObject* parent)
         : ChatTask(parent),
           m_model(std::move(model)),
           m_endpoint(std::move(endpoint)),
@@ -65,7 +66,8 @@ public:
           m_manager(this),
           m_timeout(this),
           m_firstByteTimeoutMs(qMax(1, firstByteTimeoutMs)),
-          m_idleTimeoutMs(qMax(1, idleTimeoutMs)) {
+          m_idleTimeoutMs(qMax(1, idleTimeoutMs)),
+          m_sampling(std::move(sampling)) {
         m_manager.setProxy(QNetworkProxy::NoProxy);
         m_timeout.setSingleShot(true);
         connect(&m_timeout, &QTimer::timeout, this, [this]() {
@@ -117,7 +119,8 @@ public:
                     sendPayload(payload.body);
                 });
         watcher->setFuture(QtConcurrent::run([request = m_request,
-                                              model = m_model]() {
+                                              model = m_model,
+                                              sampling = m_sampling]() {
             PreparedChatPayload payload;
             if (request.cancellation.isCancelled())
                 return payload;
@@ -125,13 +128,21 @@ public:
             payload.error = ContextAssembler::budgetError(request);
             if (!payload.error.isEmpty() || request.cancellation.isCancelled())
                 return payload;
-            QJsonObject body{
-                {"model", model},
-                {"messages", ContextAssembler::messages(request)},
-                {"stream", true},
-                {"options",
-                 QJsonObject{{"num_predict", request.maxOutputTokens},
-                             {"num_ctx", request.contextWindowTokens}}}};
+            // Declare the window explicitly so the service limit matches the
+            // budget instead of depending on an Ollama version default.
+            QJsonObject options{{"num_predict", request.maxOutputTokens},
+                                {"num_ctx", request.contextWindowTokens}};
+            // Product requests omit sampling options and keep server defaults;
+            // evaluation runs opt in explicitly.
+            if (sampling.temperature)
+                options.insert(QStringLiteral("temperature"),
+                               *sampling.temperature);
+            if (sampling.seed)
+                options.insert(QStringLiteral("seed"), *sampling.seed);
+            QJsonObject body{{"model", model},
+                             {"messages", ContextAssembler::messages(request)},
+                             {"stream", true},
+                             {"options", options}};
             if (request.keepAlivePolicy == KeepAlivePolicy::ReleaseAfterReply)
                 body.insert(QStringLiteral("keep_alive"), 0);
             else if (request.keepAlivePolicy ==
@@ -165,6 +176,11 @@ private:
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                              QNetworkRequest::ManualRedirectPolicy);
         m_reply = m_manager.post(request, body);
+        connect(m_reply, &QNetworkReply::uploadProgress, this,
+                [this, size = body.size()](qint64 sent, qint64 total) {
+                    if (sent == total && total == size)
+                        markUploaded();
+                });
         connect(m_reply, &QNetworkReply::readyRead, this,
                 [this]() { consume(false); });
         connect(m_reply, &QNetworkReply::finished, this, [this]() {
@@ -194,6 +210,8 @@ private:
                 m_cancelPoll.stop();
                 if (m_promptTokens > 0)
                     emit promptEvaluated(m_promptTokens);
+                if (m_answerTokens >= 0)
+                    emit answerEvaluated(m_answerTokens);
                 m_metrics.promptTokens = m_promptTokens;
                 emit metricsReady(m_metrics);
                 emit completed(m_answer);
@@ -246,6 +264,13 @@ private:
                                 ? localTimeoutMs
                                 : qMin<qint64>(localTimeoutMs, remaining)));
     }
+    void markUploaded() {
+        if (m_uploaded)
+            return;
+        m_uploaded = true;
+        emit requestUploaded();
+    }
+
     void fail(RagChatFailure failure, const QString& error) {
         if (m_terminal)
             return;
@@ -317,6 +342,10 @@ private:
                 object.value(QStringLiteral("prompt_eval_count")).toInt();
             if (promptTokens > 0)
                 m_promptTokens = promptTokens;
+            const int answerTokens =
+                object.value(QStringLiteral("eval_count")).toInt(-1);
+            if (answerTokens >= 0)
+                m_answerTokens = answerTokens;
             if (object.value(QStringLiteral("done")).toBool()) {
                 const auto duration = [&object](const QString& key) -> qint64 {
                     const auto value = object.value(key);
@@ -327,6 +356,7 @@ private:
                     duration(QStringLiteral("load_duration"));
                 m_metrics.promptEvalDurationNs =
                     duration(QStringLiteral("prompt_eval_duration"));
+                markUploaded();
                 m_done = true;
             }
         }
@@ -344,7 +374,10 @@ private:
     QString m_answer;
     int m_firstByteTimeoutMs;
     int m_idleTimeoutMs;
+    OllamaSamplingOptions m_sampling;
     int m_promptTokens = 0;
+    int m_answerTokens = -1;
+    bool m_uploaded = false;
     bool m_started = false;
     bool m_terminal = false;
     bool m_done = false;
@@ -352,14 +385,17 @@ private:
 }  // namespace
 OllamaChatProvider::OllamaChatProvider(QString model, QUrl endpoint,
                                        int firstByteTimeoutMs,
-                                       int idleTimeoutMs)
+                                       int idleTimeoutMs,
+                                       OllamaSamplingOptions sampling)
     : m_model(std::move(model)),
       m_endpoint(std::move(endpoint)),
       m_firstByteTimeoutMs(firstByteTimeoutMs),
-      m_idleTimeoutMs(idleTimeoutMs) {}
+      m_idleTimeoutMs(idleTimeoutMs),
+      m_sampling(std::move(sampling)) {}
 ChatTask* OllamaChatProvider::generate(const ChatRequest& request,
                                        QObject* parent) {
     return new OllamaChatTask(m_model, m_endpoint, request,
-                              m_firstByteTimeoutMs, m_idleTimeoutMs, parent);
+                              m_firstByteTimeoutMs, m_idleTimeoutMs, m_sampling,
+                              parent);
 }
 }  // namespace Rag

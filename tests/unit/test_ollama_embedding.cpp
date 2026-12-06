@@ -8,6 +8,7 @@
 #include <QtTest>
 
 #include "rag/embedding/OllamaEmbeddingProvider.h"
+#include "rag_test_identity.h"
 
 namespace {
 
@@ -73,6 +74,7 @@ class TestOllamaEmbedding : public QObject {
 
 private slots:
     void disablesTruncationAndPreservesBatch();
+    void derivedEndpointUsesIdentity();
     void serverErrors_data();
     void serverErrors();
     void invalidVectors_data();
@@ -83,17 +85,36 @@ private slots:
     void unavailableService();
 };
 
+void TestOllamaEmbedding::derivedEndpointUsesIdentity() {
+    EmbeddingServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    Rag::RagEmbeddingIdentity identity = testEmbeddingIdentity(
+        QStringLiteral("fixture"), QStringLiteral("v1"), 2,
+        QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort()));
+    // Construct through the identity-only path: the /api/embed URL must be
+    // derived from the identity endpoint, not from a moved-from string.
+    Rag::OllamaEmbeddingProvider provider(identity);
+    QString error;
+    const auto vectors = provider.embed({"first", "second"}, {}, &error);
+    QVERIFY2(error.isEmpty(), qPrintable(error));
+    QCOMPARE(vectors.size(), 2);
+    QCOMPARE(server.requestCount, 1);
+}
+
 void TestOllamaEmbedding::disablesTruncationAndPreservesBatch() {
     EmbeddingServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint());
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()));
     const QStringList texts{"Full text including the tail exception.",
                             QStringLiteral("中文前提和操作步骤。")};
     QString error = "stale error";
     const auto vectors = provider.embed(texts, {}, &error);
     QVERIFY2(error.isEmpty(), qPrintable(error));
     QCOMPARE(server.requestCount, 1);
-    QCOMPARE(server.request.value("model").toString(), QString("fixture"));
+    QCOMPARE(server.request.value("model").toString(), QString("v1"));
     QCOMPARE(server.request.value("input").toArray(),
              QJsonArray::fromStringList(texts));
     QVERIFY(server.request.value("truncate").isBool());
@@ -132,7 +153,10 @@ void TestOllamaEmbedding::serverErrors() {
     QVERIFY(server.listen(QHostAddress::LocalHost));
     server.status = status;
     server.body = body;
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint());
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()));
     QString error;
     QVERIFY(provider.embed({"evidence"}, {}, &error).isEmpty());
     QCOMPARE(server.requestCount, 1);
@@ -157,7 +181,10 @@ void TestOllamaEmbedding::invalidVectors() {
     EmbeddingServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
     server.body = body;
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint());
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()));
     QString error;
     QVERIFY(provider.embed({"first", "second"}, {}, &error).isEmpty());
     QVERIFY(!error.isEmpty());
@@ -167,8 +194,10 @@ void TestOllamaEmbedding::timeoutUsesConfiguredEndpoint() {
     EmbeddingServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
     server.holdResponse = true;
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint(),
-                                          100);
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()), 100);
     QString error;
     QElapsedTimer timer;
     timer.start();
@@ -182,8 +211,10 @@ void TestOllamaEmbedding::cancellationStopsRequest() {
     EmbeddingServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
     server.holdResponse = true;
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint(),
-                                          5000);
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()), 5000);
     Rag::RagCancellationToken cancellation;
     QTimer::singleShot(50, &server,
                        [cancellation]() { cancellation.cancel(); });
@@ -199,7 +230,10 @@ void TestOllamaEmbedding::cancellationStopsRequest() {
 void TestOllamaEmbedding::cancelledBeforeRequest() {
     EmbeddingServer server;
     QVERIFY(server.listen(QHostAddress::LocalHost));
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", server.endpoint());
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        QUrl(server.endpoint()));
     Rag::RagCancellationToken cancellation;
     cancellation.cancel();
     QString error;
@@ -213,7 +247,10 @@ void TestOllamaEmbedding::unavailableService() {
     QVERIFY(server.listen(QHostAddress::LocalHost));
     const QUrl endpoint = server.endpoint();
     server.close();
-    Rag::OllamaEmbeddingProvider provider("fixture", "v1", endpoint, 1000);
+    Rag::OllamaEmbeddingProvider provider(
+        testEmbeddingIdentity(QStringLiteral("fixture"), QStringLiteral("v1"),
+                              2),
+        endpoint, 1000);
     QString error;
     QVERIFY(provider.embed({"evidence"}, {}, &error).isEmpty());
     QVERIFY2(error.contains("Embedding network error"), qPrintable(error));

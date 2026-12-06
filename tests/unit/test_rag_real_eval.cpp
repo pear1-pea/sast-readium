@@ -25,6 +25,7 @@
 #include "rag/index/RagIndexStore.h"
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -396,7 +397,8 @@ void TestRagRealEval::runEvaluation(const QString& pdfPath) {
         HybridRetriever retriever(
             directory.filePath(QStringLiteral("rag.sqlite")));
         OllamaEmbeddingProvider embedding(
-            m_embedModel, QStringLiteral("1"),
+            testEmbeddingIdentity(m_embedModel, QStringLiteral("1"), 0,
+                                  m_endpoint),
             QUrl(m_endpoint + QStringLiteral("/api/embed")), 120000);
         for (const auto& question : crossReferenceQuestions()) {
             const QString query = QString::fromUtf8(question.question);

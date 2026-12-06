@@ -2,6 +2,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFont>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -12,6 +13,8 @@
 #include <QPointer>
 #include <QSemaphore>
 #include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -28,8 +31,10 @@
 #include "rag/controller/RagDocumentCoordinator.h"
 #include "rag/conversation/RagConversationStore.h"
 #include "rag/domain/RagConversation.h"
+#include "rag/extract/PdfTextExtractor.h"
 #include "rag/index/RagIndexStore.h"
 #include "rag/retrieve/RetrievalGating.h"
+#include "rag_test_identity.h"
 
 namespace {
 
@@ -99,24 +104,23 @@ QString writePdf(const QString& path, const QString& text) {
 struct FakeEmbeddingState {
     QHash<QString, int> embedCalls;
     QStringList models;
+    QStringList revisions;
     QString endpoint;
 };
 
 class FakeEmbeddingProvider : public Rag::EmbeddingProvider {
 public:
-    FakeEmbeddingProvider(QString model, QString version,
+    FakeEmbeddingProvider(Rag::RagEmbeddingIdentity identity,
                           std::shared_ptr<FakeEmbeddingState> state)
-        : m_model(std::move(model)),
-          m_version(std::move(version)),
-          m_state(std::move(state)) {}
+        : m_identity(std::move(identity)), m_state(std::move(state)) {}
 
-    QString modelId() const override { return m_model; }
-    QString modelVersion() const override { return m_version; }
+    Rag::RagEmbeddingIdentity identity() const override { return m_identity; }
 
     QVector<QVector<float>> embed(const QStringList& texts,
                                   const Rag::RagCancellationToken&,
                                   QString*) override {
-        ++m_state->embedCalls[m_model];
+        ++m_state->embedCalls[m_identity.model];
+        m_state->revisions.append(m_identity.revision);
         QVector<QVector<float>> vectors;
         vectors.reserve(texts.size());
         for (int i = 0; i < texts.size(); ++i) {
@@ -126,8 +130,7 @@ public:
     }
 
 private:
-    QString m_model;
-    QString m_version;
+    Rag::RagEmbeddingIdentity m_identity;
     std::shared_ptr<FakeEmbeddingState> m_state;
 };
 
@@ -140,22 +143,18 @@ struct GatedEmbeddingState {
 
 class GatedEmbeddingProvider : public Rag::EmbeddingProvider {
 public:
-    GatedEmbeddingProvider(QString model, QString version, QString endpoint,
+    GatedEmbeddingProvider(Rag::RagEmbeddingIdentity identity,
                            std::shared_ptr<GatedEmbeddingState> state)
-        : m_model(std::move(model)),
-          m_version(std::move(version)),
-          m_endpoint(std::move(endpoint)),
-          m_state(std::move(state)) {}
+        : m_identity(std::move(identity)), m_state(std::move(state)) {}
 
-    QString modelId() const override { return m_model; }
-    QString modelVersion() const override { return m_version; }
+    Rag::RagEmbeddingIdentity identity() const override { return m_identity; }
 
     QVector<QVector<float>> embed(const QStringList& texts,
                                   const Rag::RagCancellationToken&,
                                   QString*) override {
         {
             QMutexLocker lock(&m_state->mutex);
-            m_state->endpoints.append(m_endpoint);
+            m_state->endpoints.append(m_identity.endpoint);
         }
         if (m_state->blockFirst.exchange(false)) {
             m_state->gate.tryAcquire(1, 5000);
@@ -169,9 +168,7 @@ public:
     }
 
 private:
-    QString m_model;
-    QString m_version;
-    QString m_endpoint;
+    Rag::RagEmbeddingIdentity m_identity;
     std::shared_ptr<GatedEmbeddingState> m_state;
 };
 
@@ -185,6 +182,172 @@ bool waitUntil(const std::function<bool()>& predicate, int timeoutMs = 20000) {
         QTest::qWait(10);
     }
     return predicate();
+}
+
+struct IndexCounters {
+    std::atomic_int identify{0};
+    std::atomic_int extract{0};
+    std::atomic_bool mutateAfterExtract{false};
+    std::atomic_bool blockExtraction{false};
+    QString blockedPath;
+    QSemaphore* extractionEntered = nullptr;
+    QSemaphore* extractionRelease = nullptr;
+    QSemaphore* blockedExtractionFinished = nullptr;
+};
+
+/** Production extractor with optional deterministic worker checkpoints. */
+Rag::RagIndexJobHooks indexHooksFor(std::shared_ptr<IndexCounters> counters) {
+    Rag::RagIndexJobHooks hooks;
+    hooks.identify = [counters](const QString& path,
+                                const Rag::RagJobContext& context) {
+        ++counters->identify;
+        return Rag::PdfTextExtractor::identifyFile(path, context);
+    };
+    hooks.extract = [counters](const QString& path,
+                               const Rag::RagJobContext& context,
+                               const Rag::PdfIdentityCheckResult& identity) {
+        ++counters->extract;
+        if (counters->blockExtraction.load() && path == counters->blockedPath &&
+            counters->extractionEntered != nullptr) {
+            counters->extractionEntered->release();
+            counters->extractionRelease->tryAcquire(1, 30000);
+        }
+        auto result =
+            Rag::PdfTextExtractor::extractFile(path, context, identity);
+        if (path == counters->blockedPath &&
+            counters->blockedExtractionFinished != nullptr) {
+            counters->blockedExtractionFinished->release();
+        }
+        if (counters->mutateAfterExtract.load()) {
+            QFile file(path);
+            if (file.open(QIODevice::Append)) {
+                file.write("x");
+            }
+        }
+        return result;
+    };
+    return hooks;
+}
+
+bool waitForSnapshot(
+    Rag::RagDocumentCoordinator* coordinator,
+    const std::function<bool(const Rag::RagDocumentSnapshot&)>& predicate,
+    int timeoutMs = 20000) {
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        if (predicate(coordinator->currentSnapshot())) {
+            return true;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QTest::qWait(10);
+    }
+    return false;
+}
+
+bool waitForReady(Rag::RagDocumentCoordinator* coordinator,
+                  int timeoutMs = 20000) {
+    return waitForSnapshot(
+        coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.isReady();
+        },
+        timeoutMs);
+}
+
+int documentPathCount(const QString& databasePath, const QString& contentHash) {
+    const QString connectionName = QStringLiteral("rag-path-count");
+    int count = -1;
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(
+            QStringLiteral("QSQLITE"), connectionName);
+        database.setDatabaseName(databasePath);
+        if (database.open()) {
+            QSqlQuery query(database);
+            query.prepare(QStringLiteral(
+                "SELECT COUNT(*) FROM document_paths WHERE document_hash = ?"));
+            query.addBindValue(contentHash);
+            if (query.exec() && query.next()) {
+                count = query.value(0).toInt();
+            }
+        }
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+    return count;
+}
+
+void runSql(const QString& databasePath, const QString& statement,
+            const QString& contentHash) {
+    const QString connectionName = QStringLiteral("rag-test-sql");
+    {
+        QSqlDatabase database = QSqlDatabase::addDatabase(
+            QStringLiteral("QSQLITE"), connectionName);
+        database.setDatabaseName(databasePath);
+        if (database.open()) {
+            QSqlQuery query(database);
+            query.prepare(statement);
+            query.addBindValue(contentHash);
+            query.exec();
+        }
+        database.close();
+    }
+    QSqlDatabase::removeDatabase(connectionName);
+}
+
+Rag::RagIndexJobHooks fakeEmbeddingHooks(
+    QString revisionPrefix = QStringLiteral("rev")) {
+    Rag::RagIndexJobHooks hooks;
+    hooks.resolveEmbedding = [revisionPrefix](
+                                 const QString& endpoint, const QString& model,
+                                 int, const Rag::RagCancellationToken&, bool) {
+        Rag::EmbeddingResolution resolution;
+        resolution.success = true;
+        resolution.identity = testEmbeddingIdentity(
+            model, revisionPrefix + QLatin1Char('-') + model, 3, endpoint,
+            QStringLiteral("test-embed-v1"));
+        return resolution;
+    };
+    return hooks;
+}
+
+struct ResolverState {
+    QString revision = QStringLiteral("rev-1");
+    int calls = 0;
+    bool fail = false;
+    bool unsupported = false;
+    bool updateAfterFirst = false;
+    int changeAtCall = 0;
+};
+
+Rag::RagIndexJobHooks mutableEmbeddingHooks(
+    std::shared_ptr<ResolverState> state) {
+    Rag::RagIndexJobHooks hooks;
+    hooks.resolveEmbedding = [state](const QString& endpoint,
+                                     const QString& model, int,
+                                     const Rag::RagCancellationToken&, bool) {
+        ++state->calls;
+        Rag::EmbeddingResolution resolution;
+        if (state->fail) {
+            resolution.error = QStringLiteral("service unavailable");
+            return resolution;
+        }
+        if (state->unsupported) {
+            resolution.unsupported = true;
+            resolution.error = QStringLiteral("模型不支持 embedding");
+            return resolution;
+        }
+        const bool changed =
+            (state->updateAfterFirst && state->calls > 1) ||
+            (state->changeAtCall > 0 && state->calls >= state->changeAtCall);
+        const QString revision =
+            changed ? QStringLiteral("rev-2") : state->revision;
+        resolution.success = true;
+        resolution.identity = testEmbeddingIdentity(
+            model, revision, 3, endpoint, QStringLiteral("test-embed-v1"));
+        return resolution;
+    };
+    return hooks;
 }
 
 Rag::RagSettings settingsWith(QString chatModel, bool answerEnabled,
@@ -215,6 +378,21 @@ private slots:
     void retryAnswerUsesLastEvidence();
     void retryQueryRerunsSearch();
     void indexProgressAndStats();
+    void cacheHitSkipsExtraction();
+    void limitedPageCoverageSurvivesCachedReopen();
+    void forceRebuildExtractsWhenCached();
+    void sameContentAtNewPathReusesIndex();
+    void cacheHitRetargetsStalePath();
+    void cacheHitFileChangeIsNotRegistered();
+    void missingFtsRowsRebuilds();
+    void changedContentWithSameSizeAndMtimeRebuilds();
+    void policyMismatchRebuilds();
+    void extractorPolicyMismatchRebuilds();
+    void incompleteCacheRebuilds();
+    void databaseFailureIsNotCacheMiss();
+    void cancelledIdentitySkipsExtraction();
+    void fileChangeDuringExtractionKeepsOldIndex();
+    void clearDuringIndexingDropsOldWrite();
     void deleteCurrentDocumentIndex();
     void conversationHistoryOnlyUsesCompletedTurns();
     void conversationModelNotifications();
@@ -235,6 +413,12 @@ private slots:
     void invalidGatingRulesAreReportedOnTurn();
     void failedVisionProbeKeepsTextOnly_data();
     void failedVisionProbeKeepsTextOnly();
+    void embeddingResolutionFailureKeepsLexicalEvidence();
+    void embeddingDigestChangeRebuildsVectors();
+    void embeddingModelChangeDuringBuildFails();
+    void queryFallsBackWhenIdentityChanges();
+    void queryDiscardsVectorsChangedDuringEmbedding();
+    void chatModelChangeKeepsEmbedding();
 };
 
 void TestRagCoordinator::staleAnswersAreDropped() {
@@ -259,9 +443,8 @@ void TestRagCoordinator::staleAnswersAreDropped() {
         [fake]() -> std::unique_ptr<Rag::ChatProvider> {
             return std::make_unique<FakeChatProvider>(fake);
         },
-        [&embeddingFactoryCalls](
-            const QString&, const QString&, const QString&,
-            int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+        [&embeddingFactoryCalls](const Rag::RagEmbeddingIdentity&, int)
+            -> std::unique_ptr<Rag::EmbeddingProvider> {
             ++embeddingFactoryCalls;
             return nullptr;
         },
@@ -420,15 +603,14 @@ void TestRagCoordinator::embeddingSettingsFollowModel() {
     Rag::RagDocumentCoordinator coordinator(
         &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
         Rag::RagDocumentCoordinator::ChatProviderFactory{},
-        [embeddingState](const QString& modelId, const QString& version,
-                         const QString& endpoint,
+        [embeddingState](const Rag::RagEmbeddingIdentity& identity,
                          int) -> std::unique_ptr<Rag::EmbeddingProvider> {
-            embeddingState->models.append(modelId);
-            embeddingState->endpoint = endpoint;
-            return std::make_unique<FakeEmbeddingProvider>(modelId, version,
+            embeddingState->models.append(identity.model);
+            embeddingState->endpoint = identity.endpoint;
+            return std::make_unique<FakeEmbeddingProvider>(identity,
                                                            embeddingState);
         },
-        settings);
+        settings, {}, fakeEmbeddingHooks());
 
     auto waitFor = [](auto predicate) {
         QElapsedTimer timer;
@@ -463,7 +645,9 @@ void TestRagCoordinator::embeddingSettingsFollowModel() {
 
     auto snapshot = coordinator.currentSnapshot();
     QCOMPARE(snapshot.embeddingIdentity.model, QStringLiteral("model-a"));
-    QCOMPARE(snapshot.embeddingIdentity.version, QStringLiteral("1"));
+    QCOMPARE(snapshot.embeddingIdentity.revision,
+             QStringLiteral("rev-model-a"));
+    QCOMPARE(snapshot.embeddingIdentity.dimension, 3);
     QCOMPARE(embeddingState->endpoint,
              QStringLiteral("http://127.0.0.1:11434"));
     QVERIFY(embeddingState->embedCalls.value(QStringLiteral("model-a")) > 0);
@@ -479,23 +663,21 @@ void TestRagCoordinator::embeddingSettingsFollowModel() {
     next.embedModel = QStringLiteral("model-a");
     coordinator.applySettings(next);
     QVERIFY(waitEmbedding(QStringLiteral("model-a")));
-    // Switching back reuses the vectors already stored for (model-a, 1).
+    // Switching back reuses the vectors stored for the same resolved identity.
     QCOMPARE(embeddingState->embedCalls.value(QStringLiteral("model-a")),
              callsForA);
 
-    // An endpoint change keeps the same identity and reuses the vectors
-    // without starting another embedding pass.
-    const int factoryCallsBefore = embeddingState->models.size();
+    // An endpoint change is part of the identity and must rebuild vectors.
     next.endpoint = QStringLiteral("http://127.0.0.1:11435");
     coordinator.applySettings(next);
-    QTest::qWait(150);
-    QCOMPARE(coordinator.currentSnapshot().embeddingState,
-             Rag::RagEmbeddingState::Ready);
+    QVERIFY(waitFor([&coordinator]() {
+        const auto value = coordinator.currentSnapshot();
+        return value.embeddingState == Rag::RagEmbeddingState::Ready &&
+               value.embeddingIdentity.endpoint ==
+                   QStringLiteral("http://127.0.0.1:11435");
+    }));
     QCOMPARE(coordinator.currentSnapshot().embeddingIdentity.model,
              QStringLiteral("model-a"));
-    QCOMPARE(embeddingState->models.size(), factoryCallsBefore);
-    QCOMPARE(embeddingState->embedCalls.value(QStringLiteral("model-a")),
-             callsForA);
 
     next.embedModel.clear();
     next.embedVersion.clear();
@@ -611,13 +793,11 @@ void TestRagCoordinator::endpointChangeRestartsActiveEmbedding() {
     Rag::RagDocumentCoordinator coordinator(
         &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
         Rag::RagDocumentCoordinator::ChatProviderFactory{},
-        [state](const QString& modelId, const QString& version,
-                const QString& endpoint,
+        [state](const Rag::RagEmbeddingIdentity& identity,
                 int) -> std::unique_ptr<Rag::EmbeddingProvider> {
-            return std::make_unique<GatedEmbeddingProvider>(modelId, version,
-                                                            endpoint, state);
+            return std::make_unique<GatedEmbeddingProvider>(identity, state);
         },
-        settings);
+        settings, {}, fakeEmbeddingHooks());
 
     auto waitFor = [](auto predicate) {
         QElapsedTimer timer;
@@ -725,8 +905,10 @@ void TestRagCoordinator::answerDisabledStillReturnsEvidence() {
 void TestRagCoordinator::embeddingFailureKeepsLexicalEvidence() {
     class OverContextEmbedding : public Rag::EmbeddingProvider {
     public:
-        QString modelId() const override { return QStringLiteral("fixture"); }
-        QString modelVersion() const override { return QStringLiteral("1"); }
+        Rag::RagEmbeddingIdentity identity() const override {
+            return testEmbeddingIdentity(QStringLiteral("fixture"),
+                                         QStringLiteral("rev-fixture"), 3);
+        }
         QVector<QVector<float>> embed(const QStringList&,
                                       const Rag::RagCancellationToken&,
                                       QString* error) override {
@@ -746,11 +928,12 @@ void TestRagCoordinator::embeddingFailureKeepsLexicalEvidence() {
     DocumentModel model;
     Rag::RagDocumentCoordinator coordinator(
         &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr, {},
-        [](const QString&, const QString&, const QString&,
+        [](const Rag::RagEmbeddingIdentity&,
            int) -> std::unique_ptr<Rag::EmbeddingProvider> {
             return std::make_unique<OverContextEmbedding>();
         },
-        settingsWith({}, false, QStringLiteral("fixture")));
+        settingsWith({}, false, QStringLiteral("fixture")), {},
+        fakeEmbeddingHooks());
 
     QVERIFY(model.openFromFile(pdf));
     QTRY_COMPARE_WITH_TIMEOUT(coordinator.currentSnapshot().embeddingState,
@@ -985,6 +1168,1180 @@ void TestRagCoordinator::indexProgressAndStats() {
     QVERIFY(stats.current.chunkCount > 0);
     QVERIFY(stats.current.textBytes > 0);
     QVERIFY(stats.databaseBytes > 0);
+}
+
+void TestRagCoordinator::cacheHitSkipsExtraction() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("cache.pdf")),
+                 QStringLiteral("alpha evidence for the cache hit path"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("cache.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString firstHash;
+    int firstChunks = 0;
+    int firstPages = 0;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY2(waitForReady(&coordinator), "first index did not finish");
+        QCOMPARE(counters->identify.load(), 1);
+        QCOMPARE(counters->extract.load(), 1);
+        firstHash = coordinator.currentSnapshot().key.contentHash;
+        firstChunks = coordinator.currentSnapshot().chunkCount;
+        firstPages = coordinator.currentSnapshot().totalPages;
+        QVERIFY(!firstHash.isEmpty());
+        QVERIFY(firstChunks > 0);
+        QVERIFY(firstPages > 0);
+    }
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QVector<Rag::RagIndexState> states;
+    connect(&coordinator,
+            &Rag::RagDocumentCoordinator::currentDocumentStateChanged, this,
+            [&states](const Rag::RagDocumentSnapshot& snapshot) {
+                states.append(snapshot.state);
+            });
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY2(waitForReady(&coordinator), "cached reopen did not finish");
+
+    // The cache must be resolved without Poppler extraction.
+    QCOMPARE(counters->identify.load(), 1);
+    QCOMPARE(counters->extract.load(), 0);
+    const Rag::RagDocumentSnapshot snapshot = coordinator.currentSnapshot();
+    QCOMPARE(snapshot.key.contentHash, firstHash);
+    QCOMPARE(snapshot.chunkCount, firstChunks);
+    QCOMPARE(snapshot.totalPages, firstPages);
+    QVERIFY(!states.isEmpty());
+    QCOMPARE(states.first(), Rag::RagIndexState::CheckingCache);
+    QVERIFY(!states.contains(Rag::RagIndexState::Extracting));
+    QVERIFY(!states.contains(Rag::RagIndexState::Chunking));
+    QVERIFY(!states.contains(Rag::RagIndexState::Indexing));
+}
+
+void TestRagCoordinator::limitedPageCoverageSurvivesCachedReopen() {
+    QTemporaryDir directory;
+    const QString pdf = directory.filePath("mixed.pdf");
+    {
+        QPdfWriter writer(pdf);
+        QPainter painter(&writer);
+        painter.drawText(
+            80, 80,
+            "A readable page containing enough text for indexed evidence.");
+        QVERIFY(writer.newPage());
+        painter.end();
+    }
+    const QString database = directory.filePath("mixed.sqlite");
+    const auto settings = settingsWith(QString(), false);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, database, nullptr, {},
+                                                {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        QCOMPARE(coordinator.currentSnapshot().limitedTextPages,
+                 QVector<int>{1});
+        QCOMPARE(counters->extract.load(), attempt == 0 ? 1 : 0);
+    }
+}
+
+void TestRagCoordinator::forceRebuildExtractsWhenCached() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("rebuild.pdf")),
+                 QStringLiteral("alpha evidence for forced rebuild"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("rebuild.sqlite"));
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settingsWith(QString(), false),
+                                            {}, indexHooksFor(counters));
+
+    QVector<Rag::RagIndexState> states;
+    connect(&coordinator,
+            &Rag::RagDocumentCoordinator::currentDocumentStateChanged, this,
+            [&states](const Rag::RagDocumentSnapshot& snapshot) {
+                states.append(snapshot.state);
+            });
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY2(waitForReady(&coordinator), "first index did not finish");
+    QCOMPARE(counters->extract.load(), 1);
+
+    states.clear();
+    coordinator.rebuildCurrentDocument();
+    QVERIFY2(waitForReady(&coordinator, 30000), "rebuild did not finish");
+    // A forced rebuild skips the cache even though the content still matches.
+    QCOMPARE(counters->extract.load(), 2);
+    QVERIFY(states.contains(Rag::RagIndexState::Extracting));
+    QVERIFY(states.contains(Rag::RagIndexState::Chunking));
+    QVERIFY(states.contains(Rag::RagIndexState::Indexing));
+}
+
+void TestRagCoordinator::sameContentAtNewPathReusesIndex() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString firstPath =
+        writePdf(directory.filePath(QStringLiteral("copy-a.pdf")),
+                 QStringLiteral("shared evidence for two paths"));
+    const QString secondPath = directory.filePath(QStringLiteral("copy-b.pdf"));
+    QVERIFY(QFile::copy(firstPath, secondPath));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("copy.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    QString firstCanonicalPath;
+    int chunks = 0;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(firstPath));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+        firstCanonicalPath = coordinator.currentSnapshot().key.canonicalPath;
+        chunks = coordinator.currentSnapshot().chunkCount;
+    }
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(secondPath));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator));
+
+    QCOMPARE(counters->identify.load(), 1);
+    QCOMPARE(counters->extract.load(), 0);
+    QCOMPARE(coordinator.currentSnapshot().key.contentHash, contentHash);
+    QCOMPARE(coordinator.currentSnapshot().chunkCount, chunks);
+    QVERIFY(coordinator.currentSnapshot().key.canonicalPath.endsWith(
+        QStringLiteral("copy-b.pdf")));
+    QCOMPARE(documentPathCount(databasePath, contentHash), 2);
+
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    Rag::DocumentKey document;
+    document.contentHash = contentHash;
+    QVERIFY2(store.removeDocumentPath(firstCanonicalPath, &error),
+             qPrintable(error));
+    // Content is shared, so removing the first path keeps the second usable.
+    QVERIFY(store.containsDocument(document, &error));
+}
+
+void TestRagCoordinator::cacheHitRetargetsStalePath() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString firstPath =
+        writePdf(directory.filePath(QStringLiteral("retarget-a.pdf")),
+                 QStringLiteral("alpha content that will be replaced"));
+    const QString secondPath =
+        writePdf(directory.filePath(QStringLiteral("retarget-b.pdf")),
+                 QStringLiteral("bravo content that is already cached"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("retarget.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString firstHash;
+    QString secondHash;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(firstPath));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        firstHash = coordinator.currentSnapshot().key.contentHash;
+        QVERIFY(model.openFromFile(secondPath));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        secondHash = coordinator.currentSnapshot().key.contentHash;
+    }
+    QVERIFY(!firstHash.isEmpty());
+    QVERIFY(!secondHash.isEmpty());
+    QVERIFY(firstHash != secondHash);
+
+    // Replace the first file with the already cached content.
+    QVERIFY(QFile::remove(firstPath));
+    QVERIFY(QFile::copy(secondPath, firstPath));
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(firstPath));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator));
+
+    QCOMPARE(counters->extract.load(), 0);
+    QCOMPARE(coordinator.currentSnapshot().key.contentHash, secondHash);
+    QCOMPARE(documentPathCount(databasePath, secondHash), 2);
+
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    // The replaced content lost its only path and was pruned.
+    QCOMPARE(store.documentCount(&error), 1);
+    Rag::RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(firstHash, &info, &error));
+    QVERIFY(!info.found);
+}
+
+void TestRagCoordinator::cacheHitFileChangeIsNotRegistered() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("cache-change.pdf")),
+                 QStringLiteral("alpha evidence with an unchanged snapshot"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("cache-change.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+    }
+
+    auto counters = std::make_shared<IndexCounters>();
+    Rag::RagIndexJobHooks hooks = indexHooksFor(counters);
+    hooks.identify = [](const QString& path,
+                        const Rag::RagJobContext& context) {
+        const Rag::PdfIdentityCheckResult identity =
+            Rag::PdfTextExtractor::identifyFile(path, context);
+        // Mutate after the hash but before the cache lookup.
+        QFile file(path);
+        if (file.open(QIODevice::Append)) {
+            file.write("x");
+        }
+        return identity;
+    };
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {}, hooks);
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.state == Rag::RagIndexState::Failed ||
+                   snapshot.isReady();
+        },
+        30000));
+
+    QCOMPARE(counters->extract.load(), 0);
+    QCOMPARE(coordinator.currentSnapshot().state, Rag::RagIndexState::Failed);
+    QCOMPARE(coordinator.currentSnapshot().failureReason,
+             Rag::RagIndexFailureReason::FileChanged);
+    // The stale content stays indexed but must not gain the changed path.
+    QCOMPARE(documentPathCount(databasePath, contentHash), 1);
+}
+
+void TestRagCoordinator::missingFtsRowsRebuilds() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("fts.pdf")),
+                 QStringLiteral("alpha evidence for a searchable cache"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("fts.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    int chunks = 0;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+        chunks = coordinator.currentSnapshot().chunkCount;
+        QVERIFY(chunks > 0);
+    }
+    runSql(databasePath,
+           QStringLiteral("DELETE FROM chunks_fts WHERE document_hash = ?"),
+           contentHash);
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+
+    QCOMPARE(counters->extract.load(), 1);
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    Rag::RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(contentHash, &info, &error));
+    QVERIFY(info.found);
+    QCOMPARE(info.ftsChunkCount, chunks);
+}
+
+void TestRagCoordinator::changedContentWithSameSizeAndMtimeRebuilds() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("changed.pdf")),
+                 QStringLiteral("alpha evidence for the cache change test"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("changed.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString oldHash;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        oldHash = coordinator.currentSnapshot().key.contentHash;
+    }
+
+    const qint64 originalSize = QFileInfo(pdf).size();
+    const QDateTime originalModified = QFileInfo(pdf).lastModified();
+
+    // A valid but different PDF, padded to the exact original byte size.
+    const QString replacement =
+        directory.filePath(QStringLiteral("replacement.pdf"));
+    writePdf(replacement, QStringLiteral("bravo"));
+    {
+        QFile file(replacement);
+        QVERIFY(file.open(QIODevice::Append));
+        const qint64 current = file.size();
+        QVERIFY(current < originalSize);
+        QCOMPARE(file.write("%"), qint64(1));
+        file.write(QByteArray(originalSize - current - 1, 'A'));
+        file.close();
+    }
+    QCOMPARE(QFileInfo(replacement).size(), originalSize);
+    QVERIFY(QFile::remove(pdf));
+    QVERIFY(QFile::rename(replacement, pdf));
+    {
+        QFile target(pdf);
+        QVERIFY(target.open(QIODevice::ReadWrite));
+        QVERIFY(target.setFileTime(originalModified,
+                                   QFileDevice::FileModificationTime));
+        target.close();
+    }
+    QCOMPARE(QFileInfo(pdf).size(), originalSize);
+    QCOMPARE(QFileInfo(pdf).lastModified(), originalModified);
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.isReady() ||
+                   snapshot.state == Rag::RagIndexState::Failed ||
+                   snapshot.state == Rag::RagIndexState::Unsupported;
+        },
+        30000));
+
+    // The hash changed even though size and mtime were preserved.
+    QCOMPARE(counters->identify.load(), 1);
+    QCOMPARE(counters->extract.load(), 1);
+    QVERIFY(coordinator.currentSnapshot().isReady());
+    QVERIFY(coordinator.currentSnapshot().key.contentHash != oldHash);
+}
+
+void TestRagCoordinator::policyMismatchRebuilds() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("policy.pdf")),
+                 QStringLiteral("alpha evidence for a stale chunker policy"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("policy.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+    }
+    runSql(databasePath,
+           QStringLiteral("UPDATE documents SET chunker_policy = 'stale' "
+                          "WHERE document_hash = ?"),
+           contentHash);
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+
+    QCOMPARE(counters->extract.load(), 1);
+    QCOMPARE(coordinator.currentSnapshot().key.contentHash, contentHash);
+}
+
+void TestRagCoordinator::extractorPolicyMismatchRebuilds() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("extractor-policy.pdf")),
+                 QStringLiteral("alpha evidence for a stale extractor policy"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("extractor-policy.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+    }
+    runSql(databasePath,
+           QStringLiteral("UPDATE documents SET extractor_policy = 'stale' "
+                          "WHERE document_hash = ?"),
+           contentHash);
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+
+    QCOMPARE(counters->extract.load(), 1);
+    QCOMPARE(coordinator.currentSnapshot().key.contentHash, contentHash);
+}
+
+void TestRagCoordinator::incompleteCacheRebuilds() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("incomplete.pdf")),
+                 QStringLiteral("alpha evidence for an incomplete cache"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("incomplete.sqlite"));
+    const Rag::RagSettings settings = settingsWith(QString(), false);
+
+    QString contentHash;
+    int chunks = 0;
+    {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr,
+                                                {}, {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        contentHash = coordinator.currentSnapshot().key.contentHash;
+        chunks = coordinator.currentSnapshot().chunkCount;
+        QVERIFY(chunks > 0);
+    }
+    runSql(databasePath,
+           QStringLiteral("DELETE FROM chunks WHERE document_hash = ?"),
+           contentHash);
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settings, {},
+                                            indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+
+    // A documents row without chunks is not a cache hit.
+    QCOMPARE(counters->extract.load(), 1);
+    QCOMPARE(coordinator.currentSnapshot().chunkCount, chunks);
+}
+
+void TestRagCoordinator::databaseFailureIsNotCacheMiss() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("database.pdf")),
+                 QStringLiteral("alpha evidence for a database failure"));
+    // A directory at the database path makes SQLite refuse to open it.
+    const QString databasePath =
+        directory.filePath(QStringLiteral("not-a-database"));
+    QVERIFY(QDir().mkpath(databasePath));
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settingsWith(QString(), false),
+                                            {}, indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.state == Rag::RagIndexState::Failed ||
+                   snapshot.state == Rag::RagIndexState::Unsupported;
+        },
+        30000));
+
+    QCOMPARE(coordinator.currentSnapshot().state, Rag::RagIndexState::Failed);
+    QCOMPARE(coordinator.currentSnapshot().failureReason,
+             Rag::RagIndexFailureReason::Database);
+    QCOMPARE(counters->identify.load(), 1);
+    // Database errors must stop the task before extraction.
+    QCOMPARE(counters->extract.load(), 0);
+}
+
+void TestRagCoordinator::cancelledIdentitySkipsExtraction() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("cancel-identity.pdf")),
+                 QStringLiteral("alpha evidence cancelled during identity"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("cancel-identity.sqlite"));
+
+    auto counters = std::make_shared<IndexCounters>();
+    Rag::RagIndexJobHooks hooks = indexHooksFor(counters);
+    hooks.identify = [counters](const QString& path,
+                                const Rag::RagJobContext& context) {
+        ++counters->identify;
+        const Rag::PdfIdentityCheckResult identity =
+            Rag::PdfTextExtractor::identifyFile(path, context);
+        context.cancellation.cancel();
+        return identity;
+    };
+
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settingsWith(QString(), false),
+                                            {}, hooks);
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.state == Rag::RagIndexState::Cancelled ||
+                   snapshot.state == Rag::RagIndexState::Failed;
+        },
+        30000));
+
+    QCOMPARE(coordinator.currentSnapshot().state,
+             Rag::RagIndexState::Cancelled);
+    QCOMPARE(counters->extract.load(), 0);
+    QVERIFY(!QFileInfo::exists(databasePath));
+}
+
+void TestRagCoordinator::fileChangeDuringExtractionKeepsOldIndex() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("changing.pdf")),
+                 QStringLiteral("alpha evidence for a changing file"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("changing.sqlite"));
+
+    auto counters = std::make_shared<IndexCounters>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settingsWith(QString(), false),
+                                            {}, indexHooksFor(counters));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator));
+    const QString oldHash = coordinator.currentSnapshot().key.contentHash;
+    const int oldChunks = coordinator.currentSnapshot().chunkCount;
+    QVERIFY(oldChunks > 0);
+
+    counters->mutateAfterExtract.store(true);
+    coordinator.rebuildCurrentDocument();
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.state == Rag::RagIndexState::Failed ||
+                   snapshot.isReady();
+        },
+        30000));
+
+    QCOMPARE(counters->extract.load(), 2);
+    QCOMPARE(coordinator.currentSnapshot().state, Rag::RagIndexState::Failed);
+    QCOMPARE(coordinator.currentSnapshot().failureReason,
+             Rag::RagIndexFailureReason::FileChanged);
+
+    // The failed rebuild must leave the previous index intact.
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    Rag::DocumentKey document;
+    document.contentHash = oldHash;
+    QVERIFY(store.containsDocument(document, &error));
+    QCOMPARE(store.documentChunkCount(document, &error), oldChunks);
+}
+
+void TestRagCoordinator::clearDuringIndexingDropsOldWrite() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdfA =
+        writePdf(directory.filePath(QStringLiteral("clear-a.pdf")),
+                 QStringLiteral("alpha evidence survives the clear"));
+    const QString pdfB =
+        writePdf(directory.filePath(QStringLiteral("clear-b.pdf")),
+                 QStringLiteral("bravo evidence must not come back"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("clear.sqlite"));
+
+    auto counters = std::make_shared<IndexCounters>();
+    QSemaphore extractionEntered;
+    QSemaphore extractionRelease;
+    QSemaphore extractionFinished;
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(&model, databasePath, nullptr, {},
+                                            {}, settingsWith(QString(), false),
+                                            {}, indexHooksFor(counters));
+
+    QHash<QString, Rag::RagDocumentSnapshot> states;
+    connect(&coordinator, &Rag::RagDocumentCoordinator::documentStateChanged,
+            this, [&states](const Rag::RagDocumentSnapshot& snapshot) {
+                states.insert(snapshot.filePath, snapshot);
+            });
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdfA));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+    QVERIFY(model.openFromFile(pdfB));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 2, 20000);
+    QVERIFY(waitForReady(&coordinator, 30000));
+
+    const QString hashB = coordinator.currentSnapshot().key.contentHash;
+    const QString pathB = coordinator.currentSnapshot().key.canonicalPath;
+    QVERIFY(!hashB.isEmpty());
+
+    counters->blockedPath = pathB;
+    counters->extractionEntered = &extractionEntered;
+    counters->extractionRelease = &extractionRelease;
+    counters->blockedExtractionFinished = &extractionFinished;
+    counters->blockExtraction.store(true);
+    coordinator.rebuildCurrentDocument();
+    QVERIFY2(extractionEntered.tryAcquire(1, 30000),
+             "blocked extraction never started");
+
+    // Switch away, clear every index, then let the old task continue.
+    model.switchToDocument(0);
+    QSignalSpy cleared(&coordinator,
+                       &Rag::RagDocumentCoordinator::indexCleared);
+    coordinator.clearAllIndexes();
+    QVERIFY2(cleared.wait(30000), "clear did not finish");
+    extractionRelease.release(1);
+    QVERIFY2(extractionFinished.tryAcquire(1, 30000),
+             "blocked extraction never returned");
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+
+    // The current document is rebuilt after a clear; the old B task must not
+    // add its path back.
+    QVERIFY(waitForReady(&coordinator, 30000));
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    Rag::RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(hashB, &info, &error));
+    QVERIFY(!info.found);
+    QCOMPARE(states.value(pathB).state, Rag::RagIndexState::NotIndexed);
+}
+
+void TestRagCoordinator::embeddingResolutionFailureKeepsLexicalEvidence() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("resolve-failed.pdf")),
+                 QStringLiteral("alpha evidence without a model identity"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("resolve-failed.sqlite"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    resolver->fail = true;
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {}, {},
+        settingsWith({}, false, QStringLiteral("model-a")), {},
+        mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.isReady() &&
+                   snapshot.embeddingState == Rag::RagEmbeddingState::Failed;
+        },
+        30000));
+    QVERIFY(coordinator.currentSnapshot().embeddingError.contains(
+        QStringLiteral("service unavailable")));
+    QVERIFY(!coordinator.currentSnapshot().embeddingIdentity.isResolved());
+
+    bool evidenceReceived = false;
+    int nonZeroVectorScores = 0;
+    connect(&coordinator, &Rag::RagDocumentCoordinator::evidenceReady, this,
+            [&evidenceReceived,
+             &nonZeroVectorScores](const QVector<Rag::RagEvidence>& evidence) {
+                if (evidence.isEmpty()) {
+                    return;
+                }
+                evidenceReceived = true;
+                for (const auto& item : evidence) {
+                    if (item.vectorScore > 0.0) {
+                        ++nonZeroVectorScores;
+                    }
+                }
+            });
+    coordinator.queryCurrentDocument(QStringLiteral("alpha"));
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [&evidenceReceived](const Rag::RagDocumentSnapshot&) {
+            return evidenceReceived;
+        },
+        30000));
+    QCOMPARE(nonZeroVectorScores, 0);
+}
+
+void TestRagCoordinator::embeddingDigestChangeRebuildsVectors() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("digest.pdf")),
+                 QStringLiteral("alpha evidence for embedding digest"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("digest.sqlite"));
+    const Rag::RagSettings settings =
+        settingsWith({}, false, QStringLiteral("model-a"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    auto firstState = std::make_shared<FakeEmbeddingState>();
+    {
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(
+            &model, databasePath, nullptr, {},
+            [firstState](const Rag::RagEmbeddingIdentity& identity,
+                         int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+                return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                               firstState);
+            },
+            settings, {}, mutableEmbeddingHooks(resolver));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForSnapshot(
+            &coordinator,
+            [](const Rag::RagDocumentSnapshot& snapshot) {
+                return snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+            },
+            30000));
+        QCOMPARE(coordinator.currentSnapshot().embeddingIdentity.revision,
+                 QStringLiteral("rev-1"));
+        QVERIFY(firstState->embedCalls.value(QStringLiteral("model-a")) > 0);
+    }
+
+    resolver->revision = QStringLiteral("rev-2");
+    auto secondState = std::make_shared<FakeEmbeddingState>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {},
+        [secondState](const Rag::RagEmbeddingIdentity& identity,
+                      int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+            return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                           secondState);
+        },
+        settings, {}, mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+        },
+        30000));
+    QCOMPARE(coordinator.currentSnapshot().embeddingIdentity.revision,
+             QStringLiteral("rev-2"));
+    // The new digest starts a new vector set instead of reusing rev-1.
+    QVERIFY(secondState->embedCalls.value(QStringLiteral("model-a")) > 0);
+
+    Rag::RagIndexStore store;
+    QString error;
+    QVERIFY2(store.open(databasePath, &error), qPrintable(error));
+    Rag::DocumentKey document;
+    document.contentHash = coordinator.currentSnapshot().key.contentHash;
+    const Rag::RagEmbeddingIdentity oldIdentity = testEmbeddingIdentity(
+        QStringLiteral("model-a"), QStringLiteral("rev-1"), 3,
+        Rag::RagSettings::defaultEndpoint());
+    const Rag::RagEmbeddingIdentity newIdentity = testEmbeddingIdentity(
+        QStringLiteral("model-a"), QStringLiteral("rev-2"), 3,
+        Rag::RagSettings::defaultEndpoint());
+    QVERIFY(store.vectorCount(document, oldIdentity, &error) > 0);
+    QVERIFY(store.vectorCount(document, newIdentity, &error) > 0);
+}
+
+void TestRagCoordinator::embeddingModelChangeDuringBuildFails() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("mid-build.pdf")),
+                 QStringLiteral("alpha evidence for a changing model"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("mid-build.sqlite"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    resolver->updateAfterFirst = true;
+    auto embeddingState = std::make_shared<FakeEmbeddingState>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {},
+        [embeddingState](const Rag::RagEmbeddingIdentity& identity,
+                         int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+            return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                           embeddingState);
+        },
+        settingsWith({}, false, QStringLiteral("model-a")), {},
+        mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.embeddingState == Rag::RagEmbeddingState::Failed ||
+                   snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+        },
+        30000));
+    QCOMPARE(coordinator.currentSnapshot().embeddingState,
+             Rag::RagEmbeddingState::Failed);
+    QVERIFY(coordinator.currentSnapshot().embeddingError.contains(
+        QStringLiteral("模型在生成期间已更新")));
+    QVERIFY(!coordinator.currentSnapshot().embeddingIdentity.isResolved());
+
+    Rag::RagIndexStore store;
+    QString storeError;
+    QVERIFY2(store.open(databasePath, &storeError), qPrintable(storeError));
+    const Rag::RagEmbeddingIdentity started = testEmbeddingIdentity(
+        QStringLiteral("model-a"), QStringLiteral("rev-1"), 3,
+        Rag::RagSettings::defaultEndpoint());
+    Rag::RagIndexStore::PublishedVectorInfo published;
+    QVERIFY(store.publishedVectorInfo(coordinator.currentSnapshot().key,
+                                      started, &published, &storeError));
+    QVERIFY(!published.found);
+}
+
+void TestRagCoordinator::queryFallsBackWhenIdentityChanges() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("query-change.pdf")),
+                 QStringLiteral("alpha evidence for a changed query model"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("query-change.sqlite"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    auto embeddingState = std::make_shared<FakeEmbeddingState>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {},
+        [embeddingState](const Rag::RagEmbeddingIdentity& identity,
+                         int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+            return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                           embeddingState);
+        },
+        settingsWith({}, false, QStringLiteral("model-a")), {},
+        mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+        },
+        30000));
+    const int embedCallsBefore =
+        embeddingState->embedCalls.value(QStringLiteral("model-a"));
+
+    // The cached document vectors belong to rev-1, but the service now reports
+    // rev-2. The query must use lexical evidence only.
+    resolver->revision = QStringLiteral("rev-2");
+    bool evidenceReceived = false;
+    int vectorScoreCount = 0;
+    connect(&coordinator, &Rag::RagDocumentCoordinator::evidenceReady, this,
+            [&evidenceReceived,
+             &vectorScoreCount](const QVector<Rag::RagEvidence>& evidence) {
+                evidenceReceived = true;
+                for (const auto& item : evidence) {
+                    if (item.vectorScore > 0.0) {
+                        ++vectorScoreCount;
+                    }
+                }
+            });
+    coordinator.queryCurrentDocument(QStringLiteral("alpha"));
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [&evidenceReceived](const Rag::RagDocumentSnapshot&) {
+            return evidenceReceived;
+        },
+        30000));
+    QCOMPARE(embeddingState->embedCalls.value(QStringLiteral("model-a")),
+             embedCallsBefore);
+    QCOMPARE(vectorScoreCount, 0);
+}
+
+void TestRagCoordinator::queryDiscardsVectorsChangedDuringEmbedding() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("query-mid.pdf")),
+                 QStringLiteral("alpha evidence for a mid-query model change"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("query-mid.sqlite"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    auto embeddingState = std::make_shared<FakeEmbeddingState>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {},
+        [embeddingState](const Rag::RagEmbeddingIdentity& identity,
+                         int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+            return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                           embeddingState);
+        },
+        settingsWith({}, false, QStringLiteral("model-a")), {},
+        mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+        },
+        30000));
+
+    // Build used calls 1 (resolve) and 2 (confirm). The query's preliminary
+    // resolution is call 3 (rev-1), its post-embedding confirmation call 4
+    // (rev-2), so the vector contribution must be discarded.
+    resolver->changeAtCall = 4;
+    const int embedCallsBefore =
+        embeddingState->embedCalls.value(QStringLiteral("model-a"));
+    bool evidenceReceived = false;
+    int nonZeroVectorScores = 0;
+    connect(&coordinator, &Rag::RagDocumentCoordinator::evidenceReady, this,
+            [&evidenceReceived,
+             &nonZeroVectorScores](const QVector<Rag::RagEvidence>& evidence) {
+                if (evidence.isEmpty()) {
+                    return;
+                }
+                evidenceReceived = true;
+                for (const auto& item : evidence) {
+                    if (item.vectorScore > 0.0) {
+                        ++nonZeroVectorScores;
+                    }
+                }
+            });
+    coordinator.queryCurrentDocument(QStringLiteral("alpha"));
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [&evidenceReceived](const Rag::RagDocumentSnapshot&) {
+            return evidenceReceived;
+        },
+        30000));
+    QCOMPARE(embeddingState->embedCalls.value(QStringLiteral("model-a")),
+             embedCallsBefore + 1);
+    QCOMPARE(resolver->calls, 4);
+    QCOMPARE(nonZeroVectorScores, 0);
+}
+
+void TestRagCoordinator::chatModelChangeKeepsEmbedding() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("chat-only.pdf")),
+                 QStringLiteral("alpha evidence for chat settings"));
+    const QString databasePath =
+        directory.filePath(QStringLiteral("chat-only.sqlite"));
+    Rag::RagSettings settings =
+        settingsWith({}, false, QStringLiteral("model-a"));
+
+    auto resolver = std::make_shared<ResolverState>();
+    auto embeddingState = std::make_shared<FakeEmbeddingState>();
+    DocumentModel model;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, databasePath, nullptr, {},
+        [embeddingState](const Rag::RagEmbeddingIdentity& identity,
+                         int) -> std::unique_ptr<Rag::EmbeddingProvider> {
+            return std::make_unique<FakeEmbeddingProvider>(identity,
+                                                           embeddingState);
+        },
+        settings, {}, mutableEmbeddingHooks(resolver));
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitForSnapshot(
+        &coordinator,
+        [](const Rag::RagDocumentSnapshot& snapshot) {
+            return snapshot.embeddingState == Rag::RagEmbeddingState::Ready;
+        },
+        30000));
+    const int embedCalls =
+        embeddingState->embedCalls.value(QStringLiteral("model-a"));
+
+    settings.chatModel = QStringLiteral("another-chat");
+    settings.answerEnabled = true;
+    coordinator.applySettings(settings);
+    QTest::qWait(200);
+    QCOMPARE(coordinator.currentSnapshot().embeddingState,
+             Rag::RagEmbeddingState::Ready);
+    QCOMPARE(coordinator.currentSnapshot().embeddingIdentity.revision,
+             QStringLiteral("rev-1"));
+    QCOMPARE(embeddingState->embedCalls.value(QStringLiteral("model-a")),
+             embedCalls);
 }
 
 void TestRagCoordinator::deleteCurrentDocumentIndex() {

@@ -17,6 +17,7 @@
 #include "rag/index/RagIndexStore.h"
 #include "rag/retrieve/HybridRetriever.h"
 #include "rag/retrieve/RetrievalGating.h"
+#include "rag_test_identity.h"
 
 using namespace Rag;
 
@@ -368,12 +369,10 @@ class CachedEmbeddingProvider : public EmbeddingProvider {
 public:
     CachedEmbeddingProvider(QString model, QString version,
                             QHash<QString, QVector<float>> vectors)
-        : m_model(std::move(model)),
-          m_version(std::move(version)),
+        : m_identity(testEmbeddingIdentity(model, version)),
           m_vectors(std::move(vectors)) {}
 
-    QString modelId() const override { return m_model; }
-    QString modelVersion() const override { return m_version; }
+    RagEmbeddingIdentity identity() const override { return m_identity; }
     QVector<QVector<float>> embed(const QStringList& texts,
                                   const RagCancellationToken&,
                                   QString* error) override {
@@ -393,8 +392,7 @@ public:
     }
 
 private:
-    QString m_model;
-    QString m_version;
+    RagEmbeddingIdentity m_identity;
     QHash<QString, QVector<float>> m_vectors;
 };
 
@@ -653,9 +651,11 @@ void TestRagGatingEval::corpusCalibrationAndValidation() {
     while (endpoint.endsWith(QLatin1Char('/')))
         endpoint.chop(1);
     if (!embeddingModel.isEmpty()) {
+        const RagEmbeddingIdentity embeddingIdentity = testEmbeddingIdentity(
+            embeddingModel, embeddingVersion, 0, endpoint);
         OllamaEmbeddingProvider ollama(
-            embeddingModel, embeddingVersion,
-            QUrl(endpoint + QStringLiteral("/api/embed")), 120000);
+            embeddingIdentity, QUrl(endpoint + QStringLiteral("/api/embed")),
+            120000);
         QStringList chunkTexts;
         for (const auto& source : corpus) {
             for (const auto& chunk : chunksByDocument.value(source.id))
@@ -696,8 +696,8 @@ void TestRagGatingEval::corpusCalibrationAndValidation() {
                 item.vector = chunkVectors.at(offset++);
                 vectors.append(item);
             }
-            QVERIFY2(store.storeVectors(document, embeddingModel,
-                                        embeddingVersion, vectors, {}, &error),
+            QVERIFY2(store.storeVectors(document, embeddingIdentity, vectors,
+                                        {}, &error),
                      qPrintable(source.id + QStringLiteral(": ") + error));
         }
 

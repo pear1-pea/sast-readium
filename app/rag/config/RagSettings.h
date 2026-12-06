@@ -21,6 +21,7 @@ namespace Rag {
 struct RagSettings {
     QString endpoint = QStringLiteral("http://127.0.0.1:11434");
     QString embedModel;
+    /** Legacy value; ignored by the resolved embedding identity. */
     QString embedVersion;
     QString chatModel;
     bool answerEnabled = false;
@@ -39,7 +40,6 @@ struct RagSettings {
 
     bool embeddingsEnabled() const;
     bool chatEnabled() const;
-    RagEmbeddingIdentity embeddingIdentity() const;
 
     QString embedUrl() const;
     QString chatUrl() const;
@@ -52,7 +52,7 @@ struct RagSettings {
     bool save(QString* error = nullptr) const;
     bool save(QSettings& settings, QString* error = nullptr) const;
 
-    /** Set a non-empty model and fill the hidden version with "1". */
+    /** Set the model tag; the legacy version field is left untouched. */
     RagSettings withEmbeddingModel(const QString& model) const;
 
     /** Trimmed settings with a validated endpoint. */

@@ -1,0 +1,130 @@
+{
+  "schema_version": 2,
+  "corpus_id": "rag-real-baseline-2026-10",
+  "frozen_at": "2026-10-29",
+  "description": "First-round real-PDF evaluation corpus. PDFs are not committed; fetch by URL and verify SHA-256.",
+  "documents": [
+    {
+      "document_id": "rfc9110",
+      "title": "RFC 9110: HTTP Semantics",
+      "filename": "rfc9110.pdf",
+      "source_url": "https://www.rfc-editor.org/rfc/rfc9110.pdf",
+      "sha256": "60b30efa1048900833d1758440247fe8ac85a3134f2327388dcb24e07d814c89",
+      "page_count": 194,
+      "language": "en",
+      "types": [
+        "english-technical",
+        "code-abnf",
+        "cross-page"
+      ],
+      "license": "IETF Trust Legal Provisions (BCP 78); code components under Revised BSD",
+      "notes": "Definitions, method semantics, ABNF, cross-page conditions.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "license_url": "https://trustee.ietf.org/license-info",
+      "legal_redistribution": "allowed-with-attribution; code components under Revised BSD"
+    },
+    {
+      "document_id": "nist-sp800-63b-4",
+      "title": "NIST SP 800-63B-4: Authentication and Authenticator Management",
+      "filename": "nist-sp800-63b-4.pdf",
+      "source_url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-63B-4.pdf",
+      "sha256": "d9ab89576b5ae2cfb3ba37781110788dea27a85a5079496dbfc1a79834670afd",
+      "page_count": 129,
+      "language": "en",
+      "types": [
+        "english-technical",
+        "tables",
+        "conditions"
+      ],
+      "license": "US Government work / NIST publication; public domain in the US",
+      "notes": "Password and authenticator requirements, tables, exceptions.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "license_url": "https://www.nist.gov/open/license",
+      "legal_redistribution": "public-domain-with-attribution; third-party content excluded"
+    },
+    {
+      "document_id": "nist-sp800-63a-4",
+      "title": "NIST SP 800-63A-4: Identity Proofing and Enrollment",
+      "filename": "nist-sp800-63a-4.pdf",
+      "source_url": "https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-63A-4.pdf",
+      "sha256": "f83654182f0b012f17f6901e6d03e12ef2ba422b341aee875e837094f23e9ad3",
+      "page_count": 114,
+      "language": "en",
+      "types": [
+        "english-technical",
+        "steps",
+        "conditions"
+      ],
+      "license": "US Government work / NIST publication; public domain in the US",
+      "notes": "Identity proofing stages, evidence requirements, exceptions.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "license_url": "https://www.nist.gov/open/license",
+      "legal_redistribution": "public-domain-with-attribution; third-party content excluded"
+    },
+    {
+      "document_id": "arxiv-2508.21038",
+      "title": "On the Theoretical Limitations of Embedding-Based Retrieval",
+      "filename": "arxiv-2508.21038.pdf",
+      "source_url": "https://arxiv.org/pdf/2508.21038v2",
+      "sha256": "5fc546a2ac9c7614a9321f88c9dcac339e64a8401accf8ce65c41683c2a16171",
+      "page_count": 23,
+      "language": "en",
+      "types": [
+        "single-column",
+        "footnotes",
+        "tables",
+        "cross-page"
+      ],
+      "license": "CC BY 4.0",
+      "notes": "Single-column ICLR paper with footnotes, a centered table, and cross-page argument.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "version": "v2",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "legal_redistribution": "cc-by-4.0"
+    },
+    {
+      "document_id": "china-15th-plan",
+      "title": "中华人民共和国国民经济和社会发展第十五个五年规划纲要",
+      "filename": "china-15th-plan.pdf",
+      "source_url": "https://www.ndrc.gov.cn/fggz/fzzlgh/gjfzgh/202603/U020260317369114704096.pdf",
+      "sha256": "29b3c70720b1faff458a123cb29672ee2ee8874a53b6d4a91f402a73f6945027",
+      "page_count": 140,
+      "language": "zh",
+      "types": [
+        "chinese-single-column",
+        "cross-page",
+        "tables-boxes"
+      ],
+      "license": "中国政府公开文件；仅用于本地评测，不随仓库再分发",
+      "notes": "Chinese government plan with clauses, numbered sections and boxed columns.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "license_url": "https://www.ndrc.gov.cn/fggz/fzzlgh/gjfzgh/202603/U020260317369114704096.pdf",
+      "legal_redistribution": "not-assessed"
+    },
+    {
+      "document_id": "nasa-apollo11",
+      "title": "Apollo 11 Mission Report (MSC-00171)",
+      "filename": "nasa-apollo11.pdf",
+      "source_url": "https://ntrs.nasa.gov/api/citations/19700008096/downloads/19700008096.pdf",
+      "sha256": "3314d99654ebb2ac3e3ef0ab70a84be9519a5f071cf1362118b2b20a6f161dea",
+      "page_count": 359,
+      "language": "en",
+      "types": [
+        "scanned-ocr",
+        "partial-extraction",
+        "tables"
+      ],
+      "license": "NASA public domain (NTRS); third-party figures may have separate rights",
+      "notes": "Scanned historical report with noisy OCR; used to separate extraction failure from retrieval failure.",
+      "distribution_policy": "local-only",
+      "license_verified_at": "2026-10-29",
+      "license_url": "https://ntrs.nasa.gov/citations/19700008096",
+      "legal_redistribution": "public-domain-with-third-party-exceptions"
+    }
+  ]
+}

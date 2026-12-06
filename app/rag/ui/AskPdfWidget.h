@@ -33,7 +33,8 @@ public:
         RagEmbeddingState embeddingState = RagEmbeddingState::Disabled,
         int embeddedChunkCount = 0, const QString& embeddingError = {},
         RagIndexFailureReason failureReason = RagIndexFailureReason::None,
-        int processedPages = 0, int totalPages = 0);
+        int processedPages = 0, int totalPages = 0,
+        const QVector<int>& limitedTextPages = {});
     void setClearing(bool clearing);
     void setAnswerEnabled(bool enabled);
     void setEmbeddingEnabled(bool enabled);
@@ -85,6 +86,7 @@ private:
 
     QLabel* m_documentLabel = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QLabel* m_extractionNotice = nullptr;
     QProgressBar* m_progressBar = nullptr;
     QWidget* m_statePanel = nullptr;
     QLabel* m_stateTitle = nullptr;

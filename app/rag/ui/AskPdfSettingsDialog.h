@@ -81,7 +81,6 @@ private:
     QStringList m_probeQueue;
     int m_pendingProbes = 0;
     bool m_updatingModels = false;
-    bool m_embedModelTouched = false;
     bool m_started = false;
 };
 

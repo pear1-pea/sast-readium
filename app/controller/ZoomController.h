@@ -35,8 +35,6 @@ private slots:
     void onDebounceTimeout();
 
 private:
-    void apply(double factor);
-
     double m_factor = 1.0;
     ZoomType m_type = ZoomType::FixedValue;
 

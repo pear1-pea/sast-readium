@@ -192,6 +192,164 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-gating-v3.json
 超时/降级在真实旧版服务上的表现，均需要重启应用手工验收。`/api/show` 的截止
 与取消路径已用本地 HTTP fixture 覆盖；真实服务只验证了正常能力返回。
 
+## 第五批：缓存检查前置
+
+日期：2026-10-29。基线为已合并的 `224e1fa`，本次改动在该提交之上。
+
+- 身份检查与提取分离：`PdfTextExtractor::identifyFile()` 只读取文件一次、分块计算
+  SHA-256，并在 hash 前后核对大小与修改时间；`extractFile(file, context, identity)`
+  复用已验证的身份，不再计算第二个 hash。旧的 `extractFile()` 保留为便捷入口。
+- coordinator 先把状态置为 `CheckingCache`，身份确认后立即查询 `documents` 缓存；
+  命中要求 contentHash、extractor policy（`pdf-text-v2+poppler-<version>`）、
+  chunker policy、页数、chunk 数和可查询的 FTS 行全部有效。注册路径前再核对一次
+  文件快照；命中通过 `retargetDocumentPath` 删除同路径的旧内容映射，并在旧内容
+  没有其他路径时清理它，然后恢复页数/块数并直接 `Ready`，不加载 Poppler、不切分、
+  不写索引。未命中、策略不符、缓存不完整或强制重建才进入
+  `Extracting → Chunking → Indexing`，阶段序号同步后移（最终为 5）。
+- 数据库打开/查询失败按 `Database` 失败处理，不再落入重建；缓存命中注册路径时
+  在写锁内检查取消，避免与清空索引并发写回；未命中路径在全文解析期间关闭数据库
+  连接，提交前再打开。
+- 文件检查点：hash 前、hash 后、缓存查询后、提取后、事务提交前；发现文件变化
+  返回 `FileChanged`，不写新索引，旧索引保留。失败/取消不自动重试。
+- 索引 schema 升到 v4，新增 `extractor_policy`；旧库迁移后策略为空，因此每个
+  文档会重建一次。chunker policy 仍单独记录。重建会替换 chunks，配置了 embedding
+  的文档其向量也会重新生成，这是一次性升级成本。
+- 增加可注入的 `RagIndexJobHooks`（identify/extract）仅用于测试和基准，生产路径
+  不设置。
+
+自动化验收（`tests/unit/test_rag_coordinator.cpp`、`test_rag_p0.cpp`、
+`test_rag_p1.cpp`）：
+
+- 首次索引、缓存重开（身份检查 1 次、提取 0 次、无 Extracting/Chunking/Indexing
+  状态）、强制重建（即使命中仍提取）。
+- 同内容不同路径复用并保留两条路径映射；同路径内容变化（大小与 mtime 保持不变）
+  不复用；chunker 或 extractor 策略变化重建；chunks 或 FTS 行缺失重建。
+- 路径改指向已缓存内容时清理旧内容映射；缓存查询后文件变化不注册路径；数据库
+  故障不伪装成 cache miss；hash 阶段取消不提取、不写入；提取期间文件变化保留旧
+  索引；清空索引与阻塞中的旧任务并发时，旧任务不会把路径写回。
+- 取消、关闭、重建的旧结果由既有 jobId/generation 检查丢弃。
+
+性能对比方法：macOS arm64、Qt 6.11.1、Release、关闭 embedding；三份固定 PDF
+（2 页小文件、300 页普通文本、80 页双栏混排）；每种场景 3 次取中位数；RSS 来自
+`/usr/bin/time -l` 的 maximum resident set size；重开场景的文件系统缓存已被首次
+索引预热。表中时间单位 ms，内存单位 MB。
+
+| PDF | 场景 | 改动前 Ready | 改动后 Ready | 改动前 RSS | 改动后 RSS |
+| --- | --- | --- | --- | --- | --- |
+| 2 页 | 首次索引 | 22 | 25 | 26.0 | 26.2 |
+| 2 页 | 缓存重开 | 15 | 10 | 25.6 | 24.5 |
+| 300 页 | 首次索引 | 1881 | 1865 | 81.4 | 81.6 |
+| 300 页 | 缓存重开 | 1275 | 17 | 49.3 | 26.3 |
+| 80 页双栏 | 首次索引 | 1171 | 1163 | 58.7 | 58.8 |
+| 80 页双栏 | 缓存重开 | 802 | 15 | 39.6 | 25.1 |
+
+改动后重开路径的 identity 耗时为 7 ms（300 页）、4 ms（80 页）、<1 ms（2 页），
+提取耗时均为 0；首次索引的总耗时与改动前在噪声范围内，说明没有增加完整扫描。
+收益随解析成本增长：本机 300 页样本重开从 1275 ms 降到 17 ms，RSS 从 49.3 MB
+降到 26.3 MB。不同轮次之间系统负载会改变绝对时间（上一轮基线为 860 ms），所以
+以上数据全部来自同一轮 3 次中位数，只用于确认量级，不作为其他环境的固定比例。
+
+验证：`cmake --build build --config Release` 通过；`ctest` 28/28 通过；
+`pre-commit run --all-files` 通过。
+
+仍无法自动验证：真实 PDF 的复杂字体/表格解析成本、文件系统冷缓存下的 identity
+开销、刻意保持大小与 mtime 的并发改写，以及 UI 内手工打开/切 tab/取消的完整流程。
+
+## 第六批：embedding 身份与向量缓存
+
+日期：2026-10-29。基线为 `75b4fea`（缓存前置已完成）。
+
+- 配置与身份分离：`RagSettings` 只保留 endpoint、模型 tag 和启用状态；旧
+  `embedVersion` 仅作为遗留字段保留，不参与启用判断或身份比较，也不会再写入
+  `"1"`。
+- 新增 `EmbeddingIdentityResolver`：在实际 embedding 构建和查询工作流中读取
+  `/api/tags` 和 `/api/show`，解析
+  `provider + endpoint + tag + digest + encoding policy`；policy 为
+  `ollama-embed-v1`，覆盖当前 `truncate=false`、无前缀、服务端 tokenisation 的
+  行为。配置未带 tag 时只接受精确的 `model:latest`，不会自动选择其他变体；
+  `/api/show` 和 `/api/embed` 使用解析后的完整 digest（Ollama 0.40.11 已验证
+  接受 digest 作为 model 引用），identity 保留规范 tag + digest。正结果缓存
+  60 秒，可重试失败负缓存 1 秒；epoch/generation 防止旧响应覆盖新缓存或
+  `clearCache()` 后回填。同一 endpoint/tag 的普通解析合并为一个 in-flight 请求，
+  等待者各自取消/超时但不取消共享请求；强制刷新不加入旧请求。
+- 维度在首批向量成功后确认并写入身份；它只用于校验，不参与 `identityKey`。
+- `identityKey` 由显式版本化、长度前缀的字段序列化后计算 SHA-256，不依赖字符串
+  拼接或字段遍历顺序。
+- 每个 embedding job 冻结 documentHash、identity、generation 和取消令牌；所有
+  批次写入以 `build_id` 隔离的 staged build，查询不可见。结束时强制重新解析
+  digest；变化或无法确认时 abort 本 build，**不修改已发布集合**。成功时在事务中
+  校验 format、dimension、当前 chunk/hash 覆盖，再把 publish 指针原子切换到新
+  build。崩溃留下的 Building 数据始终不可读，不续用。
+- query 先检查是否有当前 identity 的完整 published build，没有则不解析、不生成
+  query embedding；有则解析身份、生成 query embedding、再次确认身份，再加载
+  published 向量。变化或失败时丢弃向量部分，保留词法结果。
+- 存储 schema v6：`vector_sets` 保存身份元数据与已确认维度；`vector_builds` 保存
+  文档、身份、buildId、状态、预期 chunk 数和维度；`chunk_vectors` 以
+  `(build_id, chunk_id)` 隔离；`document_vector_state` 保存每个
+  `(document_hash, identity_key)` 的 published build 指针。读取、计数、发布都
+  校验 `format_version`。
+- 迁移 v5→v6 删除旧 `vector_sets/chunk_vectors`，因为旧向量无法区分“已确认”和
+  “构建中断”；documents、chunks、FTS、位置映射和会话保留。文本索引替换会在同一
+  事务中清理该 hash 的 vector state/build，避免旧 build 绑定到新 chunks。
+- 维度冲突直接拒绝，不再删除其他文档的向量；同一 identity 首次发布不同维度时
+  只有一个 build 能成功。
+- 写入和读取都会校验：chunk hash、维度、BLOB 长度、有限浮点、非零范数；
+  published 复用只做一次校验，不做开始/结束双扫描。
+- 启动维护只清理 Aborted 和超过 24 小时未更新的 Building；Complete 永久保留。
+  每批写入刷新 build 的 `updated_at`，避免把长时间活动构建误判为崩溃遗留。
+- 统计区分“当前 identity 可用向量”和“全库当前 published 向量总量”；staged、
+  aborted 和 superseded 行不计入。
+- UI：Pending 显示“正在确认 embedding 模型”，失败显示解析/生成原因；索引管理
+  显示当前身份向量、全库已发布向量和文件占用；词法检索继续可用。
+
+自动化验收：
+
+- `test_embedding_identity`（18 项）：digest/policy 解析、缓存、强制刷新/负缓存、
+  digest 变化、缺失 digest/能力、不支持 embedding、模型缺失、endpoint 隔离、
+  `:latest` 严格选择、只有非 latest 变体时报错、registry 端口 tag、并发请求合并、
+  等待者取消不取消共享请求、旧 force 响应不覆盖新缓存、取消。
+- `test_rag_p1`（24 项）：staged build 不可见、发布后可见、失败 build 保留旧
+  published、维度冲突不删除、文本替换清理 build/state、同维度不同身份隔离、
+  无效向量清理、v4/v5 向量迁移保留文本、启动清理只删 Aborted/过期 Building、
+  真实子进程 kill 后 build 不可读。
+- `test_rag_coordinator`（44 项）：同身份复用、digest 变化重建、构建期间模型变化
+  失败且无 published、查询身份变化降级词法、chat 模型变化不重建 embedding、既有
+  取消/清空/竞态。
+- `test_rag_settings`（12 项）：模型即启用，遗留 version 不再决定状态或写入。
+- 全量 `ctest` 29/29、`pre-commit` 通过。
+
+真实 Ollama 验收（0.40.11，`bge-m3:latest`，真实 PDF）：
+
+- 解析 identity：endpoint `http://127.0.0.1:11434`、digest 前缀 `790764642607`、
+  policy `ollama-embed-v1`；4 个 chunk 生成后 dimension = 1024。
+- 重开文档：`stored=4 valid=4`，未再调用 embedding，状态 Ready；文本索引命中。
+- 真实查询产生向量分数（示例 `vector=0.601709`），说明文档与 query 使用了同一
+  解析身份。
+- 真实库从 v5 升级到 v6：旧向量被删除，文本索引保留；随后新建 staged build，
+  发布后 `vector_builds` 为 Complete（4 个预期 chunk、dimension 1024），
+  `document_vector_state` 指向它；重开只复用，不新建 build。
+- 独立 Ollama 实验（11435/11436，`all-minilm:latest`，dimension 384）：
+  - 基线：4 个 chunk、4 个 published 向量；查询 `vector=0.505569`。重开同一
+    endpoint/model，仍只有 1 个 build，确认复用。digest 固定改动后在 11434
+    `bge-m3` 上重新验证了新建 4 个向量和查询路径。
+  - 同 tag digest 更新：`all-minilm:latest` 从 `1b226e2802db` 切换到
+    `4f5da3bd944d`，新建 build 并发布；旧 digest 的 state 保留；查询使用新
+    identity，`vector=0.440719`。
+  - endpoint 切换：11435 → 11436 → 11435，产生两套 published 集合；切回 11435
+    只复用，不新建 build。
+  - 停服：停止 11435 后打开同一文档，embedding state = Failed、identity 为空、
+    `Connection refused`；查询返回词法证据，`vector=0`。重启服务后再打开，复用
+    原 published 集合。
+  - 构建中改配置：在 11437 加一个只延迟 `/api/embed` 的本地代理，初始 identity
+    指向 11437；首个 batch 发出后调用 `applySettings` 切到 11436。旧 build 被
+    abort（status = 2、dimension = 0、无 published），新 identity 发布为 Complete
+    （4 chunks、dimension 384）；最终查询 `vector=0.491339`。
+- 限制：构建/查询请求已绑定完整 digest；若 Ollama 版本不接受 digest 引用，会
+  失败并降级词法，不会回退到可变 tag。解析缓存 60 秒内的查询仍依赖末尾强制复核，
+  但 embedding 请求本身不会因 tag 更新而混入其他 manifest。Aborted 立即清理；
+  Building 以 24 小时租约清理，Complete 不自动删除。崩溃由 staged build 不可读
+  保证，并有真实子进程 kill 测试。
+
 ## 未完成与限制
 
 - 合成语料绕过 PDF 解析，未测试表格阅读顺序、OCR 或生成质量；本轮已使用真实
@@ -200,12 +358,19 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-gating-v3.json
   输出 warning。生成期 token 指标仍不进入离线检索报告。
 - `key_claim_support_rate` 只做人工抽样审核，不计算运行时指标。
 - 新 embedding 请求受保护，旧向量缓存不自动失效；需重建文档索引才能按新策略生成。
+- 旧 identity 的 Complete build 会保留以支持切换回去复用；目前没有“删除指定
+  identity 缓存”的 UI，只能清空全部索引或等待后续维护。
 - 邻近扩展与范围合并已通过合成基线、单元测试及 2026-10-28 的生成 PDF 验收；
   尚未评测自然来源 PDF 上的证据覆盖率与引用精度。
 - 章节信息来自 outline，带目录的真实 PDF 尚未验证；无目录时为空。
 - 本机验证环境为 Qt 6.11.1、Apple Clang 21；尚未验证项目标称 Qt 6.8.2 环境。
 - 本机 Ollama 已用于真实模型验收及本轮门控校准；自然来源 PDF、表格和代码语料上的
   回答质量、答案漏项率与长上下文 token 估算仍未完成系统评测。
+- 真实 embedding 身份、同 tag digest 更新、endpoint 切换、停服恢复和构建中改
+  配置均已用隔离 Ollama/本地延迟代理验证。
+- 构建和查询请求使用完整 digest 固定 manifest；Ollama 版本需支持 digest 引用
+  （0.40.11 已验证），否则明确失败并降级词法。Complete build 保留，Aborted/
+  过期 Building 在启动时清理。
 
 ## 本轮验证结果
 
@@ -213,7 +378,7 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-gating-v3.json
 已 review 本轮改动，再完成以下检查，原始命令输出保留于本轮执行记录：
 
 - `cmake --build build --config Release`：退出码 0。
-- `ctest --test-dir build --output-on-failure`：25/25 通过，耗时 19.80 秒。
+- `ctest --test-dir build --output-on-failure`：29/29 通过，耗时 14.43 秒。
 - `pre-commit run --all-files`：退出码 0。
 - 新增未跟踪文件额外执行 `pre-commit run --files ...`：退出码 0。
 - 评测报告导出 3 组配置、36 次查询，文档相对链接校验通过。
