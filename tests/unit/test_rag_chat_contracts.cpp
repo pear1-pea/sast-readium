@@ -167,12 +167,15 @@ private slots:
         QVERIFY(server.server.listen(QHostAddress::LocalHost));
         OllamaChatProvider provider("fixture", server.url(), 2000, 2000);
         ChatRequest request;
-        request.cancellation.deadline = QDeadlineTimer(100);
+        // The payload is prepared off the UI thread, so the budget must also
+        // cover thread-pool startup on a loaded CI runner. It still has to be
+        // shorter than the 2 s idle timeout to fire mid-stream.
+        request.cancellation.deadline = QDeadlineTimer(500);
         auto* task = provider.generate(request, this);
         QSignalSpy failed(task, &ChatTask::failed);
         QSignalSpy completed(task, &ChatTask::completed);
         task->start();
-        QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 1000);
+        QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 3000);
         QCOMPARE(qvariant_cast<RagChatFailure>(failed.first().first()),
                  RagChatFailure::Timeout);
         QCOMPARE(completed.size(), 0);
