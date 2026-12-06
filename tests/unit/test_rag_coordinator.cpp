@@ -359,6 +359,7 @@ private slots:
     void retryQueryRerunsSearch();
     void indexProgressAndStats();
     void cacheHitSkipsExtraction();
+    void limitedPageCoverageSurvivesCachedReopen();
     void forceRebuildExtractsWhenCached();
     void sameContentAtNewPathReusesIndex();
     void cacheHitRetargetsStalePath();
@@ -1199,6 +1200,36 @@ void TestRagCoordinator::cacheHitSkipsExtraction() {
     QVERIFY(!states.contains(Rag::RagIndexState::Extracting));
     QVERIFY(!states.contains(Rag::RagIndexState::Chunking));
     QVERIFY(!states.contains(Rag::RagIndexState::Indexing));
+}
+
+void TestRagCoordinator::limitedPageCoverageSurvivesCachedReopen() {
+    QTemporaryDir directory;
+    const QString pdf = directory.filePath("mixed.pdf");
+    {
+        QPdfWriter writer(pdf);
+        QPainter painter(&writer);
+        painter.drawText(
+            80, 80,
+            "A readable page containing enough text for indexed evidence.");
+        QVERIFY(writer.newPage());
+        painter.end();
+    }
+    const QString database = directory.filePath("mixed.sqlite");
+    const auto settings = settingsWith(QString(), false);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto counters = std::make_shared<IndexCounters>();
+        DocumentModel model;
+        Rag::RagDocumentCoordinator coordinator(&model, database, nullptr, {},
+                                                {}, settings, {},
+                                                indexHooksFor(counters));
+        QSignalSpy opened(&model, &DocumentModel::documentOpened);
+        QVERIFY(model.openFromFile(pdf));
+        QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+        QVERIFY(waitForReady(&coordinator));
+        QCOMPARE(coordinator.currentSnapshot().limitedTextPages,
+                 QVector<int>{1});
+        QCOMPARE(counters->extract.load(), attempt == 0 ? 1 : 0);
+    }
 }
 
 void TestRagCoordinator::forceRebuildExtractsWhenCached() {

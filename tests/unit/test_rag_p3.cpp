@@ -39,11 +39,77 @@ private slots:
     void citationPageLabels();
     void streamingHidesCitationMarkers();
     void streamingHidesSingleBracketMarkers();
+    void echoedEvidenceHeadersStayInternal() {
+        const QString headers = QStringLiteral(
+            "[chunk_id=chunk_a]\n[pages=12-13]\n[page=12]\n[/chunk]");
+        const QString raw = "before " + headers + " after [note] [1]";
+        const QString expected =
+            QStringLiteral("before \n\n\n after [note] [1]");
+        const auto answer = CitationValidator::validate(raw, {}, "doc");
+        QCOMPARE(answer.plainText, expected);
+        QCOMPARE(answer.text, expected);
+        QVERIFY(answer.citations.isEmpty());
+        for (int split = 0; split <= raw.size(); ++split) {
+            RagConversationModel model;
+            RagConversationTurn turn;
+            turn.id = "echo";
+            model.appendTurn(turn);
+            model.appendAnswerDelta(turn.id, raw.left(split));
+            QVERIFY(!model.turn(turn.id)->answerText.contains("chunk_"));
+            model.appendAnswerDelta(turn.id, raw.mid(split));
+            QCOMPARE(model.turn(turn.id)->answerText, expected);
+        }
+        RagConversationModel longHeaderModel;
+        RagConversationTurn longTurn;
+        longTurn.id = "long-echo";
+        longHeaderModel.appendTurn(longTurn);
+        const QString longHeader = "[chunk_id=" + QString(700, 'x') + "]";
+        for (const QChar character : longHeader) {
+            longHeaderModel.appendAnswerDelta(longTurn.id, QString(character));
+            QVERIFY(longHeaderModel.turn(longTurn.id)->answerText.isEmpty());
+        }
+        longHeaderModel.appendAnswerDelta(longTurn.id, "answer");
+        QCOMPARE(longHeaderModel.turn(longTurn.id)->answerText,
+                 QStringLiteral("answer"));
+        for (const auto& partial :
+             {QStringLiteral("[chunk_i"), QStringLiteral("[chunk_id=chunk_a"),
+              QStringLiteral("[pages=12-")}) {
+            QCOMPARE(CitationValidator::validate("answer " + partial, {}, "doc")
+                         .plainText,
+                     QStringLiteral("answer"));
+        }
+    }
     void beginAnswerDropsInterruptedMarker();
     void answerCopyShortcutKeepsPages();
     void conversationViewFollowsModel();
     void askPdfWidgetSubmitsAndClearsConversation();
     void statusAndSettingsButton();
+    void limitedExtractionNoticeStaysSeparateFromNoEvidence() {
+        AskPdfWidget widget;
+        DocumentKey document;
+        document.canonicalPath = QStringLiteral("/tmp/mixed.pdf");
+        document.contentHash = QStringLiteral("mixed-document");
+        document.pageCount = 359;
+        widget.setDocumentContext(document);
+        widget.setIndexState(RagIndexState::Ready, 3, {},
+                             RagEmbeddingState::Disabled, 0, {},
+                             RagIndexFailureReason::None, 359, 359, {336});
+        auto* notice = widget.findChild<QLabel*>("askPdfExtractionNotice");
+        QVERIFY(notice);
+        QVERIFY(!notice->isHidden());
+        QVERIFY(notice->text().contains(QStringLiteral("337")));
+        QVERIFY(notice->text().contains(QStringLiteral("空白页或扫描图像")));
+        widget.setClearing(true);
+        QVERIFY(notice->isHidden());
+        widget.setClearing(false);
+        QVERIFY(!notice->isHidden());
+        document.canonicalPath = QStringLiteral("/tmp/other.pdf");
+        document.contentHash = QStringLiteral("other-document");
+        widget.setDocumentContext(document);
+        QVERIFY(notice->isHidden());
+        widget.setIndexState(RagIndexState::Ready, 3);
+        QVERIFY(notice->isHidden());
+    }
     void citationLabels() {
         RagConversationTurn turn;
         turn.id = "turn_a";

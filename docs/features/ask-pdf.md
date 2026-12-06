@@ -79,6 +79,20 @@ stage so a count of zero never looks like a finished bar:
 
 Without embeddings the pipeline reports three stages.
 
+After a new extraction, pages with failed extraction or fewer than 20 trimmed
+characters are listed in a coverage notice above the conversation. Page numbers
+are PDF page positions, starting at one. This warning can include blank pages;
+it is not an OCR classification or proof that a question is unanswerable. The
+coverage list is persisted with the text index and restored without extracting
+the PDF again. Legacy indexes have unknown coverage until explicitly rebuilt;
+they do not trigger an automatic full extraction merely to populate the notice.
+
+Model-echoed evidence wrappers (`[chunk_id=...]`, `[page=...]`, `[pages=...]`,
+`[/chunk]`) are hidden from streaming answers and final copy/history text.
+They never create citations. Ordinary bracketed prose remains visible. This
+presentation filter does not remove unrelated quoted content or establish
+whether a claim is supported by a valid citation.
+
 Indexing verifies the file identity first: the worker reads the whole file once
 in the background, computes its SHA-256, and checks the size and modification
 time before and after hashing. It then looks up the content hash in
@@ -263,7 +277,10 @@ the identity again and loads only published vectors. A change or failure during
 the query discards the vector contribution and keeps lexical evidence. A
 dimension conflict is rejected instead of deleting existing vectors.
 
-The database schema is v6. Builds are isolated by
+The database schema is v7. Its nullable `limited_pages_json` stores page coverage:
+NULL means unknown legacy coverage; an empty array means known empty coverage.
+Migration from v6 preserves published vectors, chunks, and FTS rows.
+Builds are isolated by
 `(document_hash, identity_key, build_id)` and the published pointer is
 `(document_hash, identity_key)`. Migrating from v5 drops all old vectors because
 they cannot be distinguished from an interrupted, unconfirmed build; documents,

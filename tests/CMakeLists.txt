@@ -288,6 +288,13 @@ if(Python3_Interpreter_FOUND AND EXISTS ${CMAKE_SOURCE_DIR}/scripts/rag_eval/val
             --annotations ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations.json
             --schema ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations.schema.json
             --corpus-dir ${CMAKE_SOURCE_DIR}/tests/rag_eval/corpus)
+    add_test(NAME rag_eval_annotations_v3_contract
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/scripts/rag_eval/validate_annotations.py
+            --corpus ${CMAKE_SOURCE_DIR}/tests/rag_eval/corpus-v3.json
+            --annotations ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations-v3.json
+            --schema ${CMAKE_SOURCE_DIR}/tests/rag_eval/annotations.schema.json
+            --corpus-dir ${CMAKE_SOURCE_DIR}/tests/rag_eval/corpus)
 endif()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p0.cpp)
@@ -432,6 +439,32 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_pdf_viewer.cpp)
     create_integration_test(test_pdf_viewer
         integration/test_pdf_viewer.cpp)
 endif()
+
+create_integration_test(test_ask_pdf_workflow
+    integration/test_ask_pdf_workflow.cpp)
+target_sources(test_ask_pdf_workflow PRIVATE
+    ../app/rag/config/RagSettings.cpp
+    ../app/rag/controller/RagConversationModel.cpp
+    ../app/rag/controller/RagDocumentCoordinator.cpp
+    ../app/rag/conversation/RagConversationStore.cpp
+    ../app/rag/domain/RagConversation.cpp
+    ../app/rag/extract/PdfTextExtractor.cpp
+    ../app/rag/extract/PdfChunker.cpp
+    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/retrieve/EvidenceExpander.cpp
+    ../app/rag/retrieve/LexicalRetriever.cpp
+    ../app/rag/retrieve/HybridRetriever.cpp
+    ../app/rag/embedding/EmbeddingIdentityResolver.cpp
+    ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+    ../app/rag/chat/ChatProvider.h
+    ../app/rag/chat/ContextAssembler.cpp
+    ../app/rag/chat/OllamaChatProvider.cpp
+    ../app/rag/ui/AskPdfConversationView.cpp
+    ../app/rag/ui/AskPdfProgress.cpp
+    ../app/rag/ui/AskPdfState.cpp
+    ../app/rag/ui/AskPdfTurnCard.cpp
+    ../app/rag/ui/AskPdfWidget.cpp)
+target_link_libraries(test_ask_pdf_workflow PRIVATE Qt6::Sql)
 
 # ===== Smoke Test =====
 add_executable(smoke_test smoke_test.cpp)

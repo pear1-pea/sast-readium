@@ -10,6 +10,26 @@ namespace {
 // deliberately generous constant used for budgeting only.
 constexpr qint64 kMessageOverheadTokens = 16;
 
+QString withoutEvidenceHeaders(QString text) {
+    static const QRegularExpression headers(
+        QStringLiteral("\\[(?:chunk_id|pages?)=[^\\]\\r\\n]*(?:\\]|(?=\\r?\\n|$"
+                       "))|\\[/chunk\\]"));
+    text.remove(headers);
+    const int open = text.lastIndexOf('[');
+    if (open >= 0) {
+        const QString tail = text.mid(open);
+        for (const auto& prefix :
+             {QStringLiteral("[chunk_id="), QStringLiteral("[page="),
+              QStringLiteral("[pages="), QStringLiteral("[/chunk]")}) {
+            if (prefix.startsWith(tail)) {
+                text.truncate(open);
+                break;
+            }
+        }
+    }
+    return text;
+}
+
 QString citationSnippet(const QString& text) {
     QString snippet = text.simplified();
     constexpr int kMaxSnippetLength = 160;
@@ -224,12 +244,13 @@ RagAnswer CitationValidator::validate(const QString& answer,
     // models produce; an unknown id is dropped instead of leaked as text.
     const QRegularExpression pattern(
         QStringLiteral("\\[{1,2}cite:([^\\]\\r\\n]+)\\]{1,2}"));
-    auto iterator = pattern.globalMatch(answer);
+    const QString visibleAnswer = withoutEvidenceHeaders(answer);
+    auto iterator = pattern.globalMatch(visibleAnswer);
     int offset = 0;
     while (iterator.hasNext()) {
         const auto match = iterator.next();
         const QString prefix =
-            answer.mid(offset, match.capturedStart() - offset);
+            visibleAnswer.mid(offset, match.capturedStart() - offset);
         result.text += prefix;
         result.plainText += prefix;
 
@@ -260,7 +281,7 @@ RagAnswer CitationValidator::validate(const QString& answer,
         }
         offset = match.capturedEnd();
     }
-    const QString tail = answer.mid(offset);
+    const QString tail = visibleAnswer.mid(offset);
     result.text += tail;
     result.plainText += tail;
     result.text = result.text.trimmed();

@@ -80,6 +80,42 @@ private slots:
     void testExpansionTrimsSamePageOverlap();
     void testExpansionRespectsCharacterLimit();
     void testExpansionFinalMergeRespectsCharacterLimit();
+    void pureRrfKeepsNecessarySamePageSteps() {
+        QTemporaryDir directory;
+        const QString database = directory.filePath("ablation.sqlite");
+        DocumentKey doc;
+        doc.canonicalPath = directory.filePath("steps.pdf");
+        doc.contentHash = "steps";
+        doc.pageCount = 2;
+        RagIndexStore store;
+        QString error;
+        QVERIFY(store.open(database, &error));
+        QVERIFY(store.replaceDocument(
+            doc,
+            {chunk(doc, "step-a", "alpha alpha alpha", 0),
+             chunk(doc, "step-b", "alpha alpha alpha", 0),
+             chunk(doc, "other", "alpha unrelated filler words", 1)},
+            &error));
+        HybridRetriever retriever(database);
+        const RetrievalRankingPolicy pure{false, false, false, false};
+        const auto allSteps = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error,
+            HybridRetriever::RetrievalMode::LexicalOnly, pure);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(allSteps.size(), 2);
+        QCOMPARE(allSteps[0].pageStart, 0);
+        QCOMPARE(allSteps[1].pageStart, 0);
+        const auto production =
+            retriever.retrieve(doc, "alpha", 2, nullptr, {}, &error,
+                               HybridRetriever::RetrievalMode::LexicalOnly);
+        QCOMPARE(production.size(), 2);
+        QCOMPARE(production[1].pageStart, 1);
+        const auto explicitDefault =
+            retriever.retrieve(doc, "alpha", 2, nullptr, {}, &error,
+                               HybridRetriever::RetrievalMode::LexicalOnly, {});
+        QCOMPARE(explicitDefault[0].chunkId, production[0].chunkId);
+        QCOMPARE(explicitDefault[1].chunkId, production[1].chunkId);
+    }
 };
 
 void TestRagP2::testVectorCacheAndHybridRetrieval() {

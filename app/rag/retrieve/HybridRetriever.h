@@ -5,6 +5,13 @@
 
 namespace Rag {
 
+struct RetrievalRankingPolicy {
+    bool titleBoost = true;
+    bool coverageBoost = true;
+    bool lengthPenalty = true;
+    bool pageDiversity = true;
+};
+
 class HybridRetriever {
 public:
     enum class RetrievalMode { Hybrid, LexicalOnly, VectorOnly };
@@ -12,13 +19,14 @@ public:
     QVector<RagEvidence> retrieve(
         const DocumentKey& document, const QString& query, int limit,
         EmbeddingProvider* provider, const RagCancellationToken& cancel,
-        QString* error = nullptr,
-        RetrievalMode mode = RetrievalMode::Hybrid) const;
+        QString* error = nullptr, RetrievalMode mode = RetrievalMode::Hybrid,
+        const RetrievalRankingPolicy& policy = {}) const;
     QVector<RagEvidence> retrieve(
         RagIndexStore& store, const DocumentKey& document, const QString& query,
         int limit, EmbeddingProvider* provider,
         const RagCancellationToken& cancel, QString* error = nullptr,
-        RetrievalMode mode = RetrievalMode::Hybrid) const;
+        RetrievalMode mode = RetrievalMode::Hybrid,
+        const RetrievalRankingPolicy& policy = {}) const;
 
 private:
     QString m_databasePath;

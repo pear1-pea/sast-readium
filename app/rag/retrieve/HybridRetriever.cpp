@@ -41,7 +41,8 @@ HybridRetriever::HybridRetriever(QString databasePath)
 QVector<RagEvidence> HybridRetriever::retrieve(
     const DocumentKey& document, const QString& query, int limit,
     EmbeddingProvider* provider, const RagCancellationToken& cancel,
-    QString* error, RetrievalMode mode) const {
+    QString* error, RetrievalMode mode,
+    const RetrievalRankingPolicy& policy) const {
     if (error)
         error->clear();
     if (limit <= 0 || query.trimmed().isEmpty())
@@ -50,13 +51,14 @@ QVector<RagEvidence> HybridRetriever::retrieve(
     if (!store.open(m_databasePath, error))
         return {};
     return retrieve(store, document, query, limit, provider, cancel, error,
-                    mode);
+                    mode, policy);
 }
 
 QVector<RagEvidence> HybridRetriever::retrieve(
     RagIndexStore& store, const DocumentKey& document, const QString& query,
     int limit, EmbeddingProvider* provider, const RagCancellationToken& cancel,
-    QString* error, RetrievalMode mode) const {
+    QString* error, RetrievalMode mode,
+    const RetrievalRankingPolicy& policy) const {
     if (error)
         error->clear();
     if (limit <= 0 || query.trimmed().isEmpty())
@@ -146,8 +148,11 @@ QVector<RagEvidence> HybridRetriever::retrieve(
         const double text = coverage(item.text, terms);
         if (mode != RetrievalMode::VectorOnly) {
             item.rerankScore =
-                0.002 * title + 0.001 * text -
-                0.0002 * qMax(0, item.text.size() - 1200) / 1200.0;
+                (policy.titleBoost ? 0.002 * title : 0.0) +
+                (policy.coverageBoost ? 0.001 * text : 0.0) -
+                (policy.lengthPenalty
+                     ? 0.0002 * qMax(0, item.text.size() - 1200) / 1200.0
+                     : 0.0);
             item.finalScore += item.rerankScore;
         }
         results.append(std::move(item));
@@ -163,8 +168,11 @@ QVector<RagEvidence> HybridRetriever::retrieve(
         int best = 0;
         double score = -1e9;
         for (int i = 0; i < results.size(); ++i) {
-            const double adjusted = results[i].finalScore -
-                                    0.001 * pages.value(results[i].pageStart);
+            const double adjusted =
+                results[i].finalScore -
+                (policy.pageDiversity
+                     ? 0.001 * pages.value(results[i].pageStart)
+                     : 0.0);
             if (adjusted > score) {
                 score = adjusted;
                 best = i;

@@ -35,6 +35,8 @@ public:
         /** FTS rows for this content; zero means the index is not searchable.
          */
         int ftsChunkCount = 0;
+        bool extractionCoverageKnown = false;
+        QVector<int> limitedTextPages;
     };
     RagIndexStore();
     ~RagIndexStore();
@@ -60,7 +62,8 @@ public:
                          const QVector<PdfChunk>& chunks,
                          const QString& extractorPolicy,
                          const QString& chunkerPolicy, QString* error = nullptr,
-                         const RagCancellationToken* cancellation = nullptr);
+                         const RagCancellationToken* cancellation = nullptr,
+                         const QVector<int>* limitedTextPages = nullptr);
     bool registerDocumentPath(
         const DocumentKey& document, QString* error = nullptr,
         const RagCancellationToken* cancellation = nullptr);
@@ -185,6 +188,7 @@ private:
     bool migrateSchemaFromVersionZero(QString* error);
     bool ensureChunkerPolicyColumn(QString* error);
     bool ensureExtractorPolicyColumn(QString* error);
+    bool ensureExtractionCoverageColumn(QString* error);
     bool migrateVectorIdentitySchema(QString* error);
     bool deleteVectorStateForHash(const QString& documentHash, QString* error);
     bool deleteContentForHash(const QString& documentHash, QString* error);

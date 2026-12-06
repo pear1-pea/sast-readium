@@ -36,6 +36,7 @@ struct IndexJobResult {
     RagIndexFailureReason reason = RagIndexFailureReason::None;
     DocumentKey document;
     int chunkCount = 0;
+    QVector<int> limitedTextPages;
     QString error;
 };
 
@@ -448,6 +449,7 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
     entry.snapshot.state = RagIndexState::CheckingCache;
     entry.snapshot.failureReason = RagIndexFailureReason::None;
     entry.snapshot.chunkCount = 0;
+    entry.snapshot.limitedTextPages.clear();
     entry.snapshot.error.clear();
     if (forceRebuild) {
         ++entry.historyEpoch;
@@ -527,6 +529,7 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
                 it->snapshot.failureReason = result.reason;
                 it->snapshot.stageSequence = 5;
                 it->snapshot.chunkCount = result.chunkCount;
+                it->snapshot.limitedTextPages = result.limitedTextPages;
                 if (result.document.pageCount > 0) {
                     it->snapshot.totalPages = result.document.pageCount;
                 }
@@ -631,6 +634,7 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             // chunking never ran for this task.
             result.document.pageCount = cached.pageCount;
             result.chunkCount = cached.chunkCount;
+            result.limitedTextPages = cached.limitedTextPages;
             result.state = RagIndexState::Ready;
             LOG_DEBUG("RAG: index cache hit for {} ({} pages, {} chunks)",
                       path.toStdString(), result.document.pageCount,
@@ -676,6 +680,13 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             result.error = QStringLiteral("No extractable text was found");
             return result;
         }
+        for (const auto& page : extraction.pages) {
+            // This is a coverage warning, not an OCR or answerability verdict.
+            if (!page.extractionSucceeded ||
+                page.plainText.trimmed().size() < 20) {
+                result.limitedTextPages.append(page.pageIndex);
+            }
+        }
 
         postStage(3, RagIndexState::Chunking);
         const QVector<PdfChunk> chunks =
@@ -712,7 +723,8 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
         }
         if (!store.replaceDocument(result.document, chunks, extractorPolicy,
                                    chunkerPolicy, &result.error,
-                                   &context.cancellation)) {
+                                   &context.cancellation,
+                                   &result.limitedTextPages)) {
             result.state = context.isCancelled() ? RagIndexState::Cancelled
                                                  : RagIndexState::Failed;
             if (!context.isCancelled()) {
@@ -1473,6 +1485,7 @@ void RagDocumentCoordinator::deleteCurrentDocumentIndex() {
     it->snapshot.processedPages = 0;
     it->snapshot.totalPages = 0;
     it->snapshot.chunkCount = 0;
+    it->snapshot.limitedTextPages.clear();
     it->snapshot.error.clear();
     it->snapshot.embeddingState = RagEmbeddingState::Disabled;
     it->snapshot.embeddingIdentity = {};
@@ -1620,6 +1633,7 @@ void RagDocumentCoordinator::clearAllIndexes() {
                     it->snapshot.processedPages = 0;
                     it->snapshot.totalPages = 0;
                     it->snapshot.chunkCount = 0;
+                    it->snapshot.limitedTextPages.clear();
                     it->snapshot.error.clear();
                     it->snapshot.embeddingState = RagEmbeddingState::Disabled;
                     it->snapshot.embeddingIdentity = {};

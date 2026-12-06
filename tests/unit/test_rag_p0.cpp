@@ -1,4 +1,6 @@
 #include <QFile>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QtTest/QtTest>
@@ -116,6 +118,8 @@ private slots:
     void testBm25ScoresAreMonotonic();
     void testExtractionFailurePreservesFileIdentity();
     void documentStatsAndPathRemoval();
+    void extractionCoverageSurvivesCacheAndRollback();
+    void coverageMigrationKeepsPublishedVectors();
 };
 
 void TestRagP0::testPdfTextExtraction() {
@@ -659,6 +663,92 @@ void TestRagP0::documentStatsAndPathRemoval() {
              qPrintable(error));
     QVERIFY(!store.containsDocument(document, &error));
     QCOMPARE(store.documentCount(&error), 0);
+}
+
+void TestRagP0::extractionCoverageSurvivesCacheAndRollback() {
+    QTemporaryDir directory;
+    const QString path = directory.filePath("coverage.sqlite");
+    DocumentKey document;
+    document.canonicalPath = directory.filePath("partial.pdf");
+    document.contentHash = "partial-document";
+    document.pageCount = 3;
+    const auto chunks =
+        QVector<PdfChunk>{makeChunk(document, "readable", "readable evidence")};
+    const QVector<int> limited{1, 2};
+    QString error;
+    RagIndexStore store;
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    QVERIFY2(store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                   &error, nullptr, &limited),
+             qPrintable(error));
+    store.close();
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(info.extractionCoverageKnown);
+    QCOMPARE(info.limitedTextPages, limited);
+    RagCancellationToken cancelled;
+    cancelled.cancel();
+    const QVector<int> empty;
+    QVERIFY(!store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                   &error, &cancelled, &empty));
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QCOMPARE(info.limitedTextPages, limited);
+    QVERIFY(store.replaceDocument(document, chunks, "extract-v1", "chunk-v1",
+                                  &error, nullptr, &empty));
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(info.extractionCoverageKnown);
+    QVERIFY(info.limitedTextPages.isEmpty());
+}
+
+void TestRagP0::coverageMigrationKeepsPublishedVectors() {
+    QTemporaryDir directory;
+    const QString path = directory.filePath("migration.sqlite");
+    DocumentKey document;
+    document.canonicalPath = directory.filePath("legacy.pdf");
+    document.contentHash = "migration-document";
+    document.pageCount = 1;
+    const auto chunk =
+        makeChunk(document, "migration-chunk", "legacy evidence");
+    const auto identity = testEmbeddingIdentity("model", "digest", 2);
+    QString error;
+    RagIndexStore store;
+    QVERIFY(store.open(path, &error));
+    QVERIFY(store.replaceDocument(document, {chunk}, &error));
+    QVERIFY(store.storeVectors(
+        document, identity,
+        {{chunk.id, chunk.chunkHash, chunk.text, {1.0f, 0.0f}}}, {}, &error));
+    store.close();
+    const QString connection = "coverage-migration-fixture";
+    {
+        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setDatabaseName(path);
+        QVERIFY(db.open());
+        QSqlQuery query(db);
+        QVERIFY(query.exec("PRAGMA foreign_keys = OFF"));
+        QVERIFY(query.exec(
+            "CREATE TABLE documents_v6 (document_hash TEXT PRIMARY KEY, "
+            "file_size INTEGER NOT NULL, modified_time TEXT NOT NULL, "
+            "page_count INTEGER NOT NULL, "
+            "extractor_policy TEXT NOT NULL DEFAULT '', chunker_policy TEXT "
+            "NOT NULL DEFAULT '')"));
+        QVERIFY(query.exec(
+            "INSERT INTO documents_v6 SELECT document_hash, file_size, "
+            "modified_time, page_count, extractor_policy, chunker_policy FROM "
+            "documents"));
+        QVERIFY(query.exec("DROP TABLE documents"));
+        QVERIFY(query.exec("ALTER TABLE documents_v6 RENAME TO documents"));
+        QVERIFY(query.exec("PRAGMA user_version = 6"));
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(connection);
+    QVERIFY2(store.open(path, &error), qPrintable(error));
+    QCOMPARE(store.vectorCount(document, identity, &error), 1);
+    QCOMPARE(store.documentChunkCount(document, &error), 1);
+    RagIndexStore::CachedDocumentInfo info;
+    QVERIFY(store.cachedDocumentInfo(document.contentHash, &info, &error));
+    QVERIFY(!info.extractionCoverageKnown);
+    QVERIFY(info.limitedTextPages.isEmpty());
 }
 
 QTEST_MAIN(TestRagP0)

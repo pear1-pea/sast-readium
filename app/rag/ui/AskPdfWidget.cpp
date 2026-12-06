@@ -11,6 +11,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QStringList>
 #include <QStyle>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -157,6 +158,12 @@ AskPdfWidget::AskPdfWidget(QWidget* parent) : QWidget(parent) {
     layout->addWidget(m_documentLabel);
     layout->addLayout(statusRow);
     layout->addWidget(m_progressBar);
+    m_extractionNotice = new QLabel(this);
+    m_extractionNotice->setObjectName(QStringLiteral("askPdfExtractionNotice"));
+    m_extractionNotice->setWordWrap(true);
+    m_extractionNotice->setTextFormat(Qt::PlainText);
+    m_extractionNotice->hide();
+    layout->addWidget(m_extractionNotice);
     layout->addWidget(m_statePanel);
     layout->addWidget(m_conversation, 1);
     layout->addLayout(inputRow);
@@ -254,6 +261,8 @@ void AskPdfWidget::setDocumentContext(const DocumentKey& document) {
     m_documentLabel->setText(fileName.isEmpty() ? QStringLiteral("未打开 PDF")
                                                 : fileName);
     if (changed) {
+        m_extractionNotice->clear();
+        m_extractionNotice->hide();
         m_returnButton->hide();
         refreshStatusText();
         refreshEmptyState();
@@ -262,13 +271,11 @@ void AskPdfWidget::setDocumentContext(const DocumentKey& document) {
     }
 }
 
-void AskPdfWidget::setIndexState(RagIndexState state, int chunkCount,
-                                 const QString& error,
-                                 RagEmbeddingState embeddingState,
-                                 int embeddedChunkCount,
-                                 const QString& embeddingError,
-                                 RagIndexFailureReason failureReason,
-                                 int processedPages, int totalPages) {
+void AskPdfWidget::setIndexState(
+    RagIndexState state, int chunkCount, const QString& error,
+    RagEmbeddingState embeddingState, int embeddedChunkCount,
+    const QString& embeddingError, RagIndexFailureReason failureReason,
+    int processedPages, int totalPages, const QVector<int>& limitedTextPages) {
     m_state = state;
     m_failureReason = failureReason;
     m_processedPages = processedPages;
@@ -278,6 +285,28 @@ void AskPdfWidget::setIndexState(RagIndexState state, int chunkCount,
     m_embeddingState = embeddingState;
     m_embeddedChunkCount = embeddedChunkCount;
     m_embeddingError = embeddingError;
+    QStringList pages;
+    for (int page : limitedTextPages) {
+        if (page >= 0 && page < m_document.pageCount) {
+            const QString label = QString::number(page + 1);
+            if (!pages.contains(label))
+                pages.append(label);
+        }
+    }
+    const QString listed = pages.mid(0, 12).join(QStringLiteral("、"));
+    const QString suffix = pages.size() > 12
+                               ? QStringLiteral("等 %1 页").arg(pages.size())
+                               : QStringLiteral("页");
+    m_extractionNotice->setText(
+        pages.isEmpty() ? QString()
+                        : QStringLiteral("第 "
+                                         "%1%"
+                                         "2提取文字过少，可能为空白页或扫描图像"
+                                         "；这些页面的内容可能无法参与回答。")
+                              .arg(listed, suffix));
+    m_extractionNotice->setToolTip(pages.join(QStringLiteral("、")));
+    m_extractionNotice->setVisible(
+        !m_clearing && state == RagIndexState::Ready && !pages.isEmpty());
     refreshStatusText();
     refreshEmptyState();
     refreshProgress();
@@ -340,6 +369,9 @@ void AskPdfWidget::setClearing(bool clearing) {
         return;
     }
     m_clearing = clearing;
+    m_extractionNotice->setVisible(!clearing &&
+                                   m_state == RagIndexState::Ready &&
+                                   !m_extractionNotice->text().isEmpty());
     refreshStatusText();
     refreshEmptyState();
     refreshProgress();

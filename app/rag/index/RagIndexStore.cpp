@@ -20,7 +20,7 @@
 namespace Rag {
 namespace {
 
-constexpr int kSchemaVersion = 6;
+constexpr int kSchemaVersion = 7;
 
 QString databaseError(const QSqlQuery& query) {
     return query.lastError().text();
@@ -554,7 +554,10 @@ bool RagIndexStore::initializeSchema(QString* error) {
     if (!ensureExtractorPolicyColumn(error)) {
         return false;
     }
-    if (!migrateVectorIdentitySchema(error)) {
+    if (!ensureExtractionCoverageColumn(error)) {
+        return false;
+    }
+    if (version < 6 && !migrateVectorIdentitySchema(error)) {
         return false;
     }
 
@@ -669,6 +672,29 @@ bool RagIndexStore::ensureExtractorPolicyColumn(QString* error) {
 
 int RagIndexStore::vectorFormatVersion() { return 1; }
 
+bool RagIndexStore::ensureExtractionCoverageColumn(QString* error) {
+    QSqlQuery columns(m_database);
+    if (!columns.exec(QStringLiteral("PRAGMA table_info(documents)"))) {
+        setError(error, databaseError(columns));
+        return false;
+    }
+    bool found = false;
+    while (columns.next()) {
+        found = found || columns.value(1).toString() ==
+                             QStringLiteral("limited_pages_json");
+    }
+    columns.finish();
+    if (found)
+        return true;
+    QSqlQuery alter(m_database);
+    if (!alter.exec(QStringLiteral(
+            "ALTER TABLE documents ADD COLUMN limited_pages_json TEXT"))) {
+        setError(error, databaseError(alter));
+        return false;
+    }
+    return true;
+}
+
 bool RagIndexStore::migrateVectorIdentitySchema(QString* error) {
     // Schema v5 stored vectors without a build/publish boundary. Those rows
     // cannot be distinguished from an interrupted build, so they are dropped.
@@ -779,7 +805,8 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
                                     const QString& extractorPolicy,
                                     const QString& chunkerPolicy,
                                     QString* error,
-                                    const RagCancellationToken* cancellation) {
+                                    const RagCancellationToken* cancellation,
+                                    const QVector<int>* limitedTextPages) {
     setError(error, QString());
     if (!isOpen()) {
         setError(error, QStringLiteral("Index store is not open"));
@@ -792,6 +819,19 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     if (document.canonicalPath.isEmpty()) {
         setError(error, QStringLiteral("Document canonical path is empty"));
         return false;
+    }
+    QJsonArray limitedPages;
+    if (limitedTextPages) {
+        QSet<int> seen;
+        for (int page : *limitedTextPages) {
+            if (page < 0 || page >= document.pageCount || seen.contains(page)) {
+                setError(error,
+                         QStringLiteral("Invalid extraction coverage page"));
+                return false;
+            }
+            seen.insert(page);
+            limitedPages.append(page);
+        }
     }
     if (cancellation && cancellation->isCancelled()) {
         setError(error, QStringLiteral("Indexing cancelled"));
@@ -901,15 +941,20 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     }
 
     QSqlQuery updateDocument(m_database);
-    updateDocument.prepare(
-        QStringLiteral("UPDATE documents SET file_size = ?, modified_time = ?, "
-                       "page_count = ?, extractor_policy = ?, "
-                       "chunker_policy = ? WHERE document_hash = ?"));
+    updateDocument.prepare(QStringLiteral(
+        "UPDATE documents SET file_size = ?, modified_time = ?, "
+        "page_count = ?, extractor_policy = ?, "
+        "chunker_policy = ?, limited_pages_json = ? WHERE document_hash = ?"));
     updateDocument.addBindValue(document.fileSize);
     updateDocument.addBindValue(modifiedTime);
     updateDocument.addBindValue(document.pageCount);
     updateDocument.addBindValue(extractorPolicy);
     updateDocument.addBindValue(chunkerPolicy);
+    updateDocument.addBindValue(
+        limitedTextPages
+            ? QString::fromUtf8(
+                  QJsonDocument(limitedPages).toJson(QJsonDocument::Compact))
+            : QString());
     updateDocument.addBindValue(document.contentHash);
     if (!updateDocument.exec()) {
         return rollback(databaseError(updateDocument));
@@ -1356,14 +1401,14 @@ bool RagIndexStore::cachedDocumentInfo(const QString& contentHash,
     }
 
     QSqlQuery query(m_database);
-    query.prepare(
-        QStringLiteral("SELECT d.page_count, d.extractor_policy, "
-                       "d.chunker_policy, "
-                       "(SELECT COUNT(*) FROM chunks c "
-                       " WHERE c.document_hash = d.document_hash), "
-                       "(SELECT COUNT(*) FROM chunks_fts f "
-                       " WHERE f.document_hash = d.document_hash) "
-                       "FROM documents d WHERE d.document_hash = ?"));
+    query.prepare(QStringLiteral(
+        "SELECT d.page_count, d.extractor_policy, "
+        "d.chunker_policy, "
+        "(SELECT COUNT(*) FROM chunks c "
+        " WHERE c.document_hash = d.document_hash), "
+        "(SELECT COUNT(*) FROM chunks_fts f "
+        " WHERE f.document_hash = d.document_hash), d.limited_pages_json "
+        "FROM documents d WHERE d.document_hash = ?"));
     query.addBindValue(contentHash);
     if (!query.exec()) {
         setError(error, databaseError(query));
@@ -1378,6 +1423,29 @@ bool RagIndexStore::cachedDocumentInfo(const QString& contentHash,
     info->chunkerPolicy = query.value(2).toString();
     info->chunkCount = query.value(3).toInt();
     info->ftsChunkCount = query.value(4).toInt();
+    if (!query.value(5).isNull()) {
+        QJsonParseError parseError;
+        const auto coverage =
+            QJsonDocument::fromJson(query.value(5).toByteArray(), &parseError);
+        if (parseError.error != QJsonParseError::NoError ||
+            !coverage.isArray()) {
+            setError(error,
+                     QStringLiteral("Invalid cached extraction coverage"));
+            return false;
+        }
+        for (const auto& value : coverage.array()) {
+            const int page = value.toInt(-1);
+            if (!value.isDouble() || value.toDouble() != page || page < 0 ||
+                page >= info->pageCount ||
+                info->limitedTextPages.contains(page)) {
+                setError(error, QStringLiteral(
+                                    "Invalid cached extraction coverage page"));
+                return false;
+            }
+            info->limitedTextPages.append(page);
+        }
+        info->extractionCoverageKnown = true;
+    }
     return true;
 }
 

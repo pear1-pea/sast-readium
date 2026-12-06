@@ -1,6 +1,27 @@
-# Ask PDF 真实语料基线（baseline-35-v1 provisional）
+# Ask PDF 真实语料基线（baseline-35-v2）
 
-状态：**35 题（30 核心 + 4 类型探针 + 1 个 unsupported 提取探针）标注与工具链完成；34×3 真实回答是加入 unsupported 探针之前的批次，人工签字尚未完成。** 本文记录语料、标注格式、工具、三模式检索和三轮真实回答结果；不把合成测试、服务验收和真实质量评测混在一起。签收步骤见[人工签收流程](ask-pdf-signoff.md)。
+状态：**2026-11-09 已按“Agent 评审、pear 授权签收”接收，accepted-with-exceptions。** 35×3 干净运行与冻结证据已完成，35/35 题 Agent 评审与首轮评分已接收；引用、产品 UI 页级降级提示和未覆盖版式仍未通过。此状态表示基线证据和评审记录正式归档，不代表产品质量全部达标，也不表示独立人工签字。
+
+详见[签收记录](ask-pdf-baseline-v2-signoff.md)、[35 题评审表](ask-pdf-baseline-v2-worksheet.csv)和[评审与签收流程](ask-pdf-signoff.md)。下方历史批次保留用于比较，当前结论以本节及 v2 签收记录为准。
+
+签收后的页级提示、交互测试、检索消融及候选 v3 进展见
+[2026-11-09 后续交付](ask-pdf-followup-2026-11-09.md)。这些结果不追溯改变本基线评分或例外。
+
+## 0. baseline-35-v2 已接收结果
+
+本地冻结包：`~/sast-readium-eval/baseline-35-v2-frozen/`。运行与冻结 revision 均为 `bbc0b477aeb5ea8bd7ee3e6687e461c0dc334e9c`，dirty=false。35 份 parse、105 份 retrieval、105 份 answer 共 245 份报告同身份，missing=0，0 工具错误；6/6 PDF、249/249 原冻结清单项哈希匹配。
+
+| context recall | hybrid | lexical | vector |
+| --- | ---: | ---: | ---: |
+| 29 个可答且可提取题 | 0.902299 | 0.850575 | 0.741379 |
+
+每轮 34 个正常答案和 1 个 unsupported degraded；三轮 marker/valid 为 1/1、1/1、0/0。首轮脚注题和第二轮 GDP 题的合法引用均不支持结论，引用仍失败。
+
+Agent 首轮评分：1 分 16 题、0.5 分 9 题、0 分 9 题、n-a 1 题。29 个可答且可提取题要点分 **18.5/29**；5 个 unanswerable 正确拒答 **2/5**；unsupported 评测降级 **1/1**。标注结论 accept 34、accept-with-minor-fix 1。评分按要点覆盖，其他错误与引用单列；不是独立人工评分或端到端成功率。第 2/3 轮仅记录波动。
+
+Corpus SHA-256：`cbee9d21ab484963d813dfca0030433bcdfb04ba43415b7d0bcfb2d1b6a71931`；annotations SHA-256：`7a23246c6c5aa343d9407652897fbc993c18de5ca251e781fd8b55046ff35180`。逐 PDF 哈希与模型完整 digest 见签收记录及冻结 `freeze.json`，已逐项核验。
+
+保留例外：NASA Figure A-2 印刷页号 **A-13** 被冻结标注误写 A-15；产品 UI 仍缺页级降级提示；NIST 仅弱 caption 探针；双栏未验证。Agent 画面抽查仅 NIST p.22、arXiv p.2/p.4、NASA p.337，未逐画面验收所有矩形和其他表格，也未穷尽验证 unanswerable 的全文无答案性。没有独立人工复核，按 pear 本次明确授权接收上述限制；不修改冻结标注来消除例外。
 
 `11435` 隔离服务在实验结束后已停止；`11434` 未修改。PDF 与运行报告不提交仓库，语料只在本地 `tests/rag_eval/corpus/`。
 
@@ -84,7 +105,7 @@ rag_eval_annotations_contract` 只跑语义检查，pre-commit hook `rag-eval-an
 schema。`run_baseline.py` 固化 parse、三模式检索和多轮回答，失败非零退出；同一输出目录
 重跑会跳过已完整的报告（可中断续跑），设置变化会被 `run_state.json` 拒绝。`signoff.py`
 冻结报告、写 `freeze.json`、`worksheet.csv` 和签收模板，但**不签字**。流程见
-[人工签收流程](ask-pdf-signoff.md)。
+[评审与签收流程](ask-pdf-signoff.md)。
 
 已验证的失败路径：
 
@@ -138,7 +159,7 @@ Pilot 题目：RFC 9110 safe method；两处必要证据在 PDF 页索引 71（�
 
 ## 6. 真实回答（3 轮，34 题历史批次）
 
-配置：`qwen2.5:3b`，digest `357c53fb659c...`；hybrid，top-k 5，生产默认 Prompt/上下文预算，未调参。每轮 34 题。该批次早于 unsupported 探针；签收需要按[人工签收流程](ask-pdf-signoff.md)重跑 35 题。
+配置：`qwen2.5:3b`，digest `357c53fb659c...`；hybrid，top-k 5，生产默认 Prompt/上下文预算，未调参。每轮 34 题。该批次早于 unsupported 探针；后续 35×3 已完成并签收，见第 0 节。
 
 | 轮次 | 回答耗时均值 | P50 | P95 | citation markers | valid citations | 工具错误 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -176,7 +197,7 @@ Pilot 题目：RFC 9110 safe method；两处必要证据在 PDF 页索引 71（�
 ### unsupported 提取探针与端到端口径
 
 新增 `nasa-plss-figure-unsupported`：NASA Apollo 11 PDF 页索引 336（可见第 337 页，
-印刷页标 A-15）是扫描的 Portable Life Support System 图（Figure A-2，NASA-S-69-3798），
+印刷页标 A-13；冻结标注误写 A-15，作为签收例外保留）是扫描的 Portable Life Support System 图（Figure A-2，NASA-S-69-3798），
 图内标注包括 `Pressure gage` 和 `Regulator pressure gage`；提取器对该页只返回 3 个字符，
 因此标注为 `answerable + unsupported`，`required_evidence=[]`，`source_pages=[336]`，
 `source_anchor` 指向图区。
@@ -244,22 +265,18 @@ unsupported      → 单独评降级提示和完成率
 
 已修正并重跑 34 题 parse：0 failure、44/44 anchors 唯一映射、page label 与 expected pages 一致。NASA splashdown 改为 answerable/partial，直送证据回答正确；正常链路仍答“无证据”。第二次复审仍指出 enrollment 的 Section 4 错误和旧文档计数问题；这两项已再次修正。targeted re-review 对 M2、liftoff、25/5 计数和 parse 均 PASS；剩余类型覆盖限制是“真实表格行/脚注归属/栏序”未逐画面复核；34×3 已完成。
 
-## 8. 未完成与限制
+## 8. 当前限制
 
-- 35 题已有 30 核心 agent second pass + type-probe targeted review；仍不是人工签字，内容分不冻结。
-- 类型探针覆盖 ABNF、table caption、脚注、Theorem/Table；arXiv 实际为单栏，已修正 corpus type，不再声称跨栏覆盖。NIST/arXiv/China 的真实表格行、脚注归属仍未逐画面复核。
-- 必要证据直送只跑了 8 个代表题，尚未覆盖全部失败题；NIST 63A/arXiv location 的弱 quote 已修正。
-- 34×3 真实回答已完成并复用索引；该批次不含 unsupported 探针，35×3 需按签收流程重跑。
-- unsupported 探针已加入（NASA 页索引 336，Figure A-2），runner 能记录并走 degraded 路径；
-  产品 UI 仍没有页级“无法提取文本”的独立提示，只有通用 `NoEvidence`。
-- 未对表格阅读顺序、脚注归属、栏序做逐题人工画面复核；类型探针只是最小覆盖。
+- 引用支持失败和产品 UI 页级降级提示缺口保持未通过；合法 marker 不等于引用支持结论。
+- 已完成四页 Agent 画面抽查，未完成全量页面/矩形检查；双栏未验证，表格 caption 探针仍弱。
+- NASA unsupported 探针页号 minor fix 留到下一版；本批运行报告和标注哈希不变。
+- 必要证据直送只覆盖 8 个代表题，不作全量失败归因。
+- 未进行独立人工复核；当前正式状态依据 pear 对本批 Agent 评审的明确授权。
 - `Complete` 旧 identity build 保留；没有单 identity 清理 UI。
-- 11435 已停止；重跑需要先启动隔离服务。
 
 ## 9. 下一步
 
-1. 按[人工签收流程](ask-pdf-signoff.md)重跑 35×3，冻结证据包，由独立人工完成 35/35 标注复核和回答评分。
-2. 扩大“必要证据直送”诊断到剩余失败题；直送仍错才优先修 Prompt/生成，直送正确则修上下文/检索。
-3. 当前最明显的可优化项是**引用遵循**：先确认 Prompt 与模型能力，不与其他算法同时调整。
-4. 保持 v1 扩展修复；人工签收后再把 provisional 改为正式 `baseline-35-v1`。
-5. 补产品侧页级降级提示（“该页无法提取文本”），与 `rag_eval` 的 degraded 指标对齐。
+1. 引用修复作为独立实验，保留本批结果作对照，不回填本次评分。 已完成 [2026-11-09 引用实验](ask-pdf-citation-experiment.md)：结构化输出改善语法，但支持度失败，未接入生产。
+2. 扩大必要证据直送诊断，区分上下文问题和生成问题。
+3. 补产品 UI 页级提取降级提示，并单独验收。
+4. 下一批修正 NASA 印刷页号，补真实表格行、双栏与更全面的矩形/无答案性检查，再重新冻结。

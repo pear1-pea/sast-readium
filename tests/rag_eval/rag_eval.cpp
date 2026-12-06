@@ -119,6 +119,9 @@ struct Options {
     int embedTimeoutMs = 180000;
     bool reuseIndex = false;
     bool manualEvidence = false;
+    QString rankingPolicy = QStringLiteral("production");
+    bool expandEvidence = true;
+    bool dedupOnly = false;
 };
 
 QString sha256File(const QString& path) {
@@ -431,6 +434,9 @@ QJsonObject configJson(const Options& options, const QString& extractorPolicy,
         {"reuse_index", options.reuseIndex},
         {"embed_timeout_ms", options.embedTimeoutMs},
         {"manual_evidence", options.manualEvidence},
+        {"ranking_policy", options.rankingPolicy},
+        {"expand_evidence", options.expandEvidence},
+        {"dedup_only", options.dedupOnly},
         {"context_window_tokens", kContextWindow},
         {"expansion_max_characters", kExpansionMaxCharacters},
         {"pdf_sha256", pdfHash},
@@ -770,6 +776,19 @@ int main(int argc, char** argv) {
     QCommandLineOption manualEvidenceOption(
         QStringLiteral("manual-evidence"),
         QStringLiteral("Answer from annotated necessary evidence only"));
+    QCommandLineOption rankingOption(
+        QStringLiteral("ranking-policy"),
+        QStringLiteral("production, rrf, title, coverage, length, diverse"),
+        QStringLiteral("policy"), QStringLiteral("production"));
+    QCommandLineOption noExpansionOption(
+        QStringLiteral("no-expansion"),
+        QStringLiteral("Skip evidence expansion for ablation"));
+    parser.addOption(rankingOption);
+    parser.addOption(noExpansionOption);
+    QCommandLineOption dedupOnlyOption(
+        QStringLiteral("dedup-only"),
+        QStringLiteral("Merge overlapping hits without adding neighbors"));
+    parser.addOption(dedupOnlyOption);
     parser.addOptions({corpusOption, annotationsOption, corpusDirOption,
                        outOption, workDirOption, questionOption, modeOption,
                        retrievalOption, topKOption, endpointOption, embedOption,
@@ -825,6 +844,28 @@ int main(int argc, char** argv) {
     options.chatModel = parser.value(chatOption);
     options.reuseIndex = parser.isSet(reuseOption);
     options.manualEvidence = parser.isSet(manualEvidenceOption);
+    options.rankingPolicy = parser.value(rankingOption);
+    const QStringList policies{
+        QStringLiteral("production"), QStringLiteral("rrf"),
+        QStringLiteral("title"),      QStringLiteral("coverage"),
+        QStringLiteral("length"),     QStringLiteral("diverse")};
+    if (!policies.contains(options.rankingPolicy)) {
+        err << "rag_eval: invalid --ranking-policy\n";
+        return 64;
+    }
+    const int policyLevel =
+        options.rankingPolicy == QStringLiteral("production")
+            ? 4
+            : policies.indexOf(options.rankingPolicy) - 1;
+    const RetrievalRankingPolicy rankingPolicy{
+        policyLevel >= 1, policyLevel >= 2, policyLevel >= 3, policyLevel >= 4};
+    options.expandEvidence = !parser.isSet(noExpansionOption);
+    options.dedupOnly = parser.isSet(dedupOnlyOption);
+    if (!options.expandEvidence && options.dedupOnly) {
+        err << "rag_eval: --dedup-only conflicts with --no-expansion\n";
+        return 64;
+    }
+
     options.embedTimeoutMs = parser.value(embedTimeoutOption).toInt();
     if (options.embedTimeoutMs <= 0) {
         err << "rag_eval: --embed-timeout-ms must be positive\n";
@@ -1319,12 +1360,15 @@ int main(int argc, char** argv) {
                         rawEvidence = retriever.retrieve(
                             store, document, question.question, options.topK,
                             provider.get(), cancel, &retrievalError,
-                            HybridRetriever::RetrievalMode::VectorOnly);
+                            HybridRetriever::RetrievalMode::VectorOnly,
+                            rankingPolicy);
                     } else {
                         HybridRetriever retriever(dbPath);
                         rawEvidence = retriever.retrieve(
                             store, document, question.question, options.topK,
-                            provider.get(), cancel, &retrievalError);
+                            provider.get(), cancel, &retrievalError,
+                            HybridRetriever::RetrievalMode::Hybrid,
+                            rankingPolicy);
                     }
                     const qint64 retrievalMs = retrievalTimer.elapsed();
                     if (!retrievalError.isEmpty()) {
@@ -1332,8 +1376,16 @@ int main(int argc, char** argv) {
                                  retrievalError);
                     }
                     if (retrievalError.isEmpty()) {
-                        const auto expanded = EvidenceExpander::expand(
-                            rawEvidence, store, document, {}, &expansionError);
+                        EvidenceExpansion expansion;
+                        if (options.dedupOnly) {
+                            expansion.neighborRadius = 0;
+                        }
+                        const auto expanded =
+                            options.expandEvidence
+                                ? EvidenceExpander::expand(rawEvidence, store,
+                                                           document, expansion,
+                                                           &expansionError)
+                                : rawEvidence;
                         if (!expansionError.isEmpty()) {
                             addError(QStringLiteral("expansion: ") +
                                      expansionError);

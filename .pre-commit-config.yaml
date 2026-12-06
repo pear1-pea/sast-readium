@@ -78,6 +78,13 @@ repos:
         additional_dependencies: [jsonschema]
         files: ^(tests/rag_eval/(annotations|corpus).*\.json|scripts/rag_eval/validate_annotations\.py)$
         pass_filenames: false
+      - id: rag-eval-annotations-v3
+        name: RAG eval candidate v3 annotations schema
+        entry: python scripts/rag_eval/validate_annotations.py --require-jsonschema --corpus tests/rag_eval/corpus-v3.json --annotations tests/rag_eval/annotations-v3.json
+        language: python
+        additional_dependencies: [jsonschema]
+        files: ^(tests/rag_eval/(annotations|corpus).*\.json|scripts/rag_eval/validate_annotations\.py)$
+        pass_filenames: false
 
   # For some reason, this hook is not working as expected
   # Markdown formatting and linting

@@ -254,6 +254,7 @@ struct RagDocumentSnapshot {
     int totalPages = 0;
     int chunkCount = 0;
     QString error;
+    QVector<int> limitedTextPages;
     RagEmbeddingState embeddingState = RagEmbeddingState::Disabled;
     RagEmbeddingIdentity embeddingIdentity;
     int embeddedChunkCount = 0;
