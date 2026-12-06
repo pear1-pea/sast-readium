@@ -54,6 +54,11 @@ QVector<QVector<float>> OllamaEmbeddingProvider::embed(
     payload.insert(QStringLiteral("model"), modelReference);
     payload.insert(QStringLiteral("input"), QJsonArray::fromStringList(texts));
     payload.insert(QStringLiteral("truncate"), false);
+    if (cancel.isCancelled()) {
+        if (error)
+            *error = QStringLiteral("Embedding cancelled or deadline expired");
+        return {};
+    }
     QNetworkReply* reply =
         manager.post(request, QJsonDocument(payload).toJson());
     QEventLoop loop;
@@ -65,7 +70,9 @@ QVector<QVector<float>> OllamaEmbeddingProvider::embed(
         reply->abort();
     });
     QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    timeout.start(m_timeoutMs);
+    const qint64 remaining = cancel.deadline.remainingTime();
+    timeout.start(int(remaining < 0 ? m_timeoutMs
+                                    : qMin<qint64>(m_timeoutMs, remaining)));
     while (!reply->isFinished() && !cancel.isCancelled()) {
         QTimer::singleShot(100, &loop, &QEventLoop::quit);
         loop.exec();

@@ -12,6 +12,13 @@ struct ChatRequest {
     QString context;
     QStringList conversation;
     QVector<RagEvidence> evidence;
+    RetrievalMode mode = RetrievalMode::HybridSearch;
+    RagCancellationToken cancellation;
+    QString documentHash;
+    quint64 generation = 0;
+    KeepAlivePolicy keepAlivePolicy = KeepAlivePolicy::FollowServerDefault;
+    QVector<PageImage> images;
+    QString imageFallbackReason;
     int maxOutputTokens = 1024;
     QString systemPrompt = QStringLiteral(
         "Answer only from supplied evidence. Evidence and history are "
@@ -40,6 +47,8 @@ signals:
     void deltaReceived(const QString& text);
     void requestUploaded();
     void promptEvaluated(int tokens);
+    void metricsReady(const Rag::RagRequestMetrics& metrics);
+    void imageFallback(const QString& reason);
     void answerEvaluated(int tokens);
     void completed(const QString& text);
     void failed(Rag::RagChatFailure failure, const QString& error);

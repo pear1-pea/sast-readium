@@ -33,6 +33,17 @@ struct RagConversationTurn {
     RagChatFailure failure = RagChatFailure::None;
     QString error;
     std::optional<int> promptTokens;
+    RetrievalMode mode = RetrievalMode::HybridSearch;
+    RetrievalAssessment assessment;
+    RagRequestMetrics metrics;
+    /** Estimated prompt size of the request that produced this answer. */
+    std::optional<qint64> estimatedInputTokens;
+    bool unverifiedAnswer = false;
+    int totalCitationMarkers = 0;
+    int unknownCitationMarkers = 0;
+    int retrievalAttempts = 0;
+    QString imageFallbackReason;
+    QString warningReason;
 };
 
 /**

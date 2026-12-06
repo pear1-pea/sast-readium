@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QByteArray>
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDateTime>
+#include <QDeadlineTimer>
 #include <QIODevice>
 #include <QMetaType>
 #include <QRectF>
@@ -13,8 +15,55 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 
 namespace Rag {
+
+enum class RetrievalMode { HybridSearch, FullDocument };
+enum class EvidenceConfidence { Unassessed, High, Medium, Low };
+enum class ChannelBand { Unassessed, Weak, Intermediate, Strong };
+enum class KeepAlivePolicy {
+    FollowServerDefault,
+    ReleaseAfterReply,
+    ExtendRetention
+};
+
+struct RetrievalSignals {
+    bool vectorConfigured = false;
+    bool vectorAvailable = false;
+    int lexicalCandidateCount = 0;
+    int vectorCandidateCount = 0;
+    std::optional<double> top1RawBm25;
+    std::optional<double> top1LexicalScore;
+    std::optional<double> lexicalTermCoverage;
+    std::optional<double> top1VectorScore;
+    std::optional<double> vectorTop10Margin;
+};
+
+struct RetrievalAssessment {
+    EvidenceConfidence level = EvidenceConfidence::Unassessed;
+    ChannelBand lexicalBand = ChannelBand::Unassessed;
+    ChannelBand vectorBand = ChannelBand::Unassessed;
+    bool hardInterceptionAllowed = false;
+    QString bucketKey;
+    QString reasonCode;
+    RetrievalSignals retrievalSignals;
+};
+
+struct RagRequestMetrics {
+    qint64 loadDurationNs = -1;
+    qint64 promptEvalDurationNs = -1;
+    qint64 timeToFirstContentMs = -1;
+    int promptTokens = 0;
+};
+
+struct PageImage {
+    QString documentHash;
+    int pageIndex = -1;
+    quint64 generation = 0;
+    QByteArray jpegBase64;
+    int estimatedTokens = 1536;
+};
 
 struct DocumentFingerprint {
     QString canonicalPath;
@@ -44,6 +93,7 @@ struct DocumentKey {
 struct RagCancellationToken {
     std::shared_ptr<std::atomic_bool> flag =
         std::make_shared<std::atomic_bool>(false);
+    QDeadlineTimer deadline{QDeadlineTimer::Forever};
 
     void cancel() const {
         if (flag) {
@@ -52,7 +102,8 @@ struct RagCancellationToken {
     }
 
     bool isCancelled() const {
-        return flag && flag->load(std::memory_order_relaxed);
+        return deadline.hasExpired() ||
+               (flag && flag->load(std::memory_order_relaxed));
     }
 };
 
@@ -114,6 +165,7 @@ struct RagEvidence {
     QString text;
     QString sectionPath;
     QVector<ChunkPageLocation> locations;
+    std::optional<double> rawBm25;
     double lexicalScore = 0.0;
     double vectorScore = 0.0;
     double rerankScore = 0.0;
@@ -135,6 +187,9 @@ struct RagAnswer {
     /** Clean text without citation markers, used for copy/history. */
     QString plainText;
     QVector<RagCitation> citations;
+    int totalCitationMarkers = 0;
+    int unknownCitationMarkers = 0;
+    bool unverifiedAnswer = false;
 };
 
 /** Terminal reason for a chat generation attempt. */
@@ -151,7 +206,14 @@ enum class RagChatFailure {
 };
 
 /** Lifecycle state of one conversation turn. */
-enum class RagTurnState { Retrieving, Generating, Ready, Failed, Cancelled };
+enum class RagTurnState {
+    Retrieving,
+    Generating,
+    Ready,
+    Failed,
+    Cancelled,
+    AwaitingApproval
+};
 
 enum class RagIndexState {
     NotIndexed,
@@ -282,6 +344,9 @@ struct RagIndexStats {
 
 }  // namespace Rag
 
+Q_DECLARE_METATYPE(Rag::RetrievalMode)
+Q_DECLARE_METATYPE(Rag::RetrievalAssessment)
+Q_DECLARE_METATYPE(Rag::RagRequestMetrics)
 Q_DECLARE_METATYPE(Rag::RagIndexStats)
 Q_DECLARE_METATYPE(Rag::RagChatFailure)
 Q_DECLARE_METATYPE(Rag::RagTurnState)

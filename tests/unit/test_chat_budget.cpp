@@ -159,6 +159,132 @@ private slots:
         QVERIFY(result.evidence.isEmpty());
     }
 
+    void fullDocumentKeepsEvidenceBeforeHistory() {
+        auto later = evidence("later", "Second page.");
+        later.pageStart = later.pageEnd = 3;
+        auto earlier = evidence("earlier", QStringLiteral("第一页完整证据。"));
+        const auto request = ContextAssembler::assembleFullDocument(
+            "current", {later, earlier},
+            {"old q", "old a", "recent q", "recent a"});
+        QVERIFY2(request.assemblyError.isEmpty(),
+                 qPrintable(request.assemblyError));
+        QCOMPARE(request.mode, RetrievalMode::FullDocument);
+        QCOMPARE(request.evidence.size(), 2);
+        QCOMPARE(request.evidence.first().chunkId, QString("earlier"));
+        QCOMPARE(request.evidence.first().locations.first().charStart,
+                 earlier.locations.first().charStart);
+        QCOMPARE(request.evidence.first().locations.first().boundingRects,
+                 earlier.locations.first().boundingRects);
+        const auto messages = ContextAssembler::messages(request);
+        QCOMPARE(messages.size(), 7);
+        QVERIFY(messages[1].toObject()["content"].toString().contains(
+            "[chunk_id=earlier]"));
+        QCOMPARE(messages[2].toObject()["content"].toString(),
+                 QString("old q"));
+        QCOMPARE(messages.last().toObject()["content"].toString(),
+                 QString("current"));
+        auto second = request;
+        second.question = "follow up";
+        second.conversation = {"other", "history"};
+        QCOMPARE(ContextAssembler::messages(second)[1], messages[1]);
+        QCOMPARE(request.estimatedInputTokens,
+                 ContextAssembler::estimateInputTokens(request));
+    }
+
+    void fullDocumentAllOrNothingWithLatestHistory() {
+        const auto item = evidence("full", QString(1200, 'a'));
+        const auto minimal =
+            ContextAssembler::assembleFullDocument("q", {item}, {});
+        auto budget = exactBudget(minimal);
+        QCOMPARE(ContextAssembler::assembleFullDocument("q", {item}, {}, budget)
+                     .evidence.size(),
+                 1);
+        --budget.contextWindowTokens;
+        const auto rejected =
+            ContextAssembler::assembleFullDocument("q", {item}, {}, budget);
+        QVERIFY(!rejected.assemblyError.isEmpty());
+        QVERIFY(rejected.evidence.isEmpty());
+        QVERIFY(rejected.context.isEmpty());
+        budget = exactBudget(minimal);
+        const auto withHistory = ContextAssembler::assembleFullDocument(
+            "q", {item}, {"previous question", QString(1800, 'h')}, budget);
+        QVERIFY(!withHistory.assemblyError.isEmpty());
+        QVERIFY(withHistory.evidence.isEmpty());
+    }
+
+    void fullDocumentKeepsContiguousHistorySuffix() {
+        const auto item = evidence("full", "Complete source.");
+        const auto minimal = ContextAssembler::assembleFullDocument(
+            "q", {item}, {"recent q", "recent a"});
+        const auto request = ContextAssembler::assembleFullDocument(
+            "q", {item},
+            {"old q", "old a", QString(4000, 'm'), "middle a", "recent q",
+             "recent a"},
+            exactBudget(minimal));
+        QVERIFY(request.assemblyError.isEmpty());
+        QCOMPARE(request.conversation, (QStringList{"recent q", "recent a"}));
+        QCOMPARE(request.droppedHistoryTurns, 2);
+    }
+
+    void fullDocumentAbortsOnCancellation() {
+        QVector<RagEvidence> chunks;
+        for (int i = 0; i < 8; ++i)
+            chunks.append(evidence(QString::number(i), QString(500, 'a')));
+        RagCancellationToken cancelled;
+        cancelled.cancel();
+        const auto request = ContextAssembler::assembleFullDocument(
+            "q", chunks, {"previous question", "previous answer"}, {},
+            &cancelled);
+        QVERIFY(!request.assemblyError.isEmpty());
+        QVERIFY(request.evidence.isEmpty());
+        QVERIFY(request.context.isEmpty());
+        RagCancellationToken live;
+        const auto complete =
+            ContextAssembler::assembleFullDocument("q", chunks, {}, {}, &live);
+        QVERIFY2(complete.assemblyError.isEmpty(),
+                 qPrintable(complete.assemblyError));
+        QCOMPARE(complete.evidence.size(), chunks.size());
+    }
+
+    void visualBudgetDropsImagesBeforeText() {
+        auto request = ContextAssembler::assembleFullDocument(
+            "q", {evidence("full", "Complete source.")}, {});
+        const QString context = request.context;
+        PageImage first;
+        first.documentHash = "document";
+        first.pageIndex = 1;
+        first.jpegBase64 = "aGVsbG8=";
+        auto second = first;
+        second.pageIndex = 2;
+        request.images = {first};
+        auto budget = exactBudget(request);
+        request.contextWindowTokens = budget.contextWindowTokens;
+        request.images.append(second);
+        ContextAssembler::fitImagesToBudget(request);
+        QCOMPARE(request.images.size(), 1);
+        QCOMPARE(request.context, context);
+        QVERIFY(!request.imageFallbackReason.isEmpty());
+        request.contextWindowTokens -= 2000;
+        ContextAssembler::fitImagesToBudget(request);
+        QVERIFY(request.images.isEmpty());
+        QCOMPARE(request.context, context);
+    }
+
+    void citationDiagnosticsIgnoreOrdinaryMarkdown() {
+        const auto source = evidence("valid", "Evidence.");
+        auto answer = CitationValidator::validate(
+            "A [normal label](https://example.org) [[cite:valid]] [cite:bad] "
+            "[[cite:bad]]",
+            {source}, "document");
+        QCOMPARE(answer.totalCitationMarkers, 3);
+        QCOMPARE(answer.unknownCitationMarkers, 2);
+        QVERIFY(!answer.unverifiedAnswer);
+        answer = CitationValidator::validate("Uncited claim [ordinary]",
+                                             {source}, "document");
+        QCOMPARE(answer.totalCitationMarkers, 0);
+        QVERIFY(answer.unverifiedAnswer);
+    }
+
     void outputReservationReducesInputCapacity() {
         const auto item = evidence("rule", QString(500, 'a'));
         const auto full = ContextAssembler::assembleBudgeted("q", {item}, {});

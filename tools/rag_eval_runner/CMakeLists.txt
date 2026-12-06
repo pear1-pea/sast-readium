@@ -8,6 +8,7 @@ add_executable(rag_eval_runner
     ${CMAKE_SOURCE_DIR}/app/rag/eval/RunTrace.cpp
     ${CMAKE_SOURCE_DIR}/app/rag/extract/PdfChunker.cpp
     ${CMAKE_SOURCE_DIR}/app/rag/extract/PdfTextExtractor.cpp
+    ${CMAKE_SOURCE_DIR}/app/rag/index/DocumentStructureGraph.cpp
     ${CMAKE_SOURCE_DIR}/app/rag/index/RagIndexStore.cpp
     ${CMAKE_SOURCE_DIR}/app/rag/retrieve/EvidenceExpander.cpp
     ${CMAKE_SOURCE_DIR}/app/rag/retrieve/HybridRetriever.cpp
@@ -34,6 +35,7 @@ target_include_directories(rag_eval_runner PRIVATE
 )
 
 target_link_libraries(rag_eval_runner PRIVATE
+    Qt6::Concurrent
     Qt6::Core
     Qt6::Network
     Qt6::Sql

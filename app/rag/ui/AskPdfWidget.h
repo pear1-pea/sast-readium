@@ -52,6 +52,7 @@ signals:
     void settingsRequested();
     void indexManagementRequested();
     void regenerateTurnRequested(const QString& turnId);
+    void forceAnswerRequested(const QString& turnId, quint64 generation);
     void stopGenerationRequested();
     void clearConversationRequested();
     void retryAnswerRequested();

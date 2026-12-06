@@ -6,14 +6,18 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QShowEvent>
+#include <QSpinBox>
 #include <QVBoxLayout>
+#include <limits>
 
 namespace Rag {
 namespace {
@@ -90,6 +94,70 @@ void AskPdfSettingsDialog::buildUi() {
     m_answerCheck->setChecked(m_initial.answerEnabled);
     layout->addWidget(m_answerCheck);
 
+    auto* advanced = new QGroupBox(QStringLiteral("问答选项"), this);
+    auto* options = new QFormLayout(advanced);
+    auto addOption = [advanced, options](const QString& text, bool checked) {
+        auto* check = new QCheckBox(text, advanced);
+        check->setChecked(checked);
+        options->addRow(check);
+        return check;
+    };
+    m_fullDocumentCheck = addOption(QStringLiteral("预算允许时使用全文"),
+                                    m_initial.fullDocumentModeEnabled);
+    m_hardInterceptionCheck =
+        addOption(QStringLiteral("拦截低置信度回答（需已校准规则）"),
+                  m_initial.hardInterceptionEnabled);
+    m_graphCheck = addOption(QStringLiteral("扩展章节及交叉引用证据"),
+                             m_initial.graphExpansionEnabled);
+    m_rewriteCheck = addOption(QStringLiteral("证据不足时重写一次问题"),
+                               m_initial.queryRewriteEnabled);
+    m_llmRewriteCheck = addOption(QStringLiteral("使用回答模型重写问题"),
+                                  m_initial.llmQueryRewriteEnabled);
+    m_llmRewriteCheck->setEnabled(m_rewriteCheck->isChecked());
+    connect(m_rewriteCheck, &QCheckBox::toggled, m_llmRewriteCheck,
+            &QWidget::setEnabled);
+    m_visionCheck = addOption(QStringLiteral("附带最多两页图像（需视觉模型）"),
+                              m_initial.visionAttachmentEnabled);
+    m_visionStatus = new QLabel(QStringLiteral("视觉能力尚未检查"), advanced);
+    m_visionStatus->setWordWrap(true);
+    options->addRow(m_visionStatus);
+
+    m_keepAliveCombo = new QComboBox(advanced);
+    m_keepAliveCombo->addItem(
+        QStringLiteral("遵循服务默认值"),
+        static_cast<int>(KeepAlivePolicy::FollowServerDefault));
+    m_keepAliveCombo->addItem(
+        QStringLiteral("回答后立即释放"),
+        static_cast<int>(KeepAlivePolicy::ReleaseAfterReply));
+    m_keepAliveCombo->addItem(
+        QStringLiteral("保留模型 10 分钟"),
+        static_cast<int>(KeepAlivePolicy::ExtendRetention));
+    m_keepAliveCombo->setCurrentIndex(m_keepAliveCombo->findData(
+        static_cast<int>(m_initial.keepAlivePolicy)));
+    options->addRow(QStringLiteral("模型保留"), m_keepAliveCombo);
+    m_timeoutSpin = new QSpinBox(advanced);
+    m_timeoutSpin->setRange(1, std::numeric_limits<int>::max());
+    m_timeoutSpin->setSuffix(QStringLiteral(" ms"));
+    m_timeoutSpin->setValue(m_initial.requestTimeoutMs);
+    options->addRow(QStringLiteral("整轮超时"), m_timeoutSpin);
+
+    auto* rulesRow = new QHBoxLayout();
+    m_gatingRulesEdit = new QLineEdit(m_initial.gatingRulesPath, advanced);
+    m_gatingRulesEdit->setPlaceholderText(
+        QStringLiteral("未选择时仅提示，不硬拦截"));
+    rulesRow->addWidget(m_gatingRulesEdit, 1);
+    auto* browseRules = new QPushButton(QStringLiteral("选择…"), advanced);
+    rulesRow->addWidget(browseRules);
+    connect(browseRules, &QPushButton::clicked, this, [this]() {
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("选择本地校准规则"), m_gatingRulesEdit->text(),
+            QStringLiteral("JSON (*.json);;所有文件 (*)"));
+        if (!path.isEmpty())
+            m_gatingRulesEdit->setText(path);
+    });
+    options->addRow(QStringLiteral("校准规则"), rulesRow);
+    layout->addWidget(advanced);
+
     m_hint = new QLabel(
         QStringLiteral("关闭回答生成后，仍可使用本地证据搜索；Embedding 模型"
                        "就绪时，语义检索也会继续工作。"),
@@ -152,6 +220,8 @@ void AskPdfSettingsDialog::buildUi() {
         if (!m_updatingModels) {
             cancelProbes();
             resetStatuses();
+            m_visionModels.clear();
+            updateVisionCapability();
         }
     });
 }
@@ -172,6 +242,17 @@ void AskPdfSettingsDialog::closeEvent(QCloseEvent* event) {
 void AskPdfSettingsDialog::onEndpointEdited() {
     cancelProbes();
     resetStatuses();
+    m_visionModels.clear();
+    updateVisionCapability();
+}
+
+void AskPdfSettingsDialog::updateVisionCapability() {
+    m_chatVisionCapable =
+        m_visionModels.contains(ModelCombo::selectedTag(m_chatCombo));
+    m_visionStatus->setText(
+        m_chatVisionCapable
+            ? QStringLiteral("已确认当前模型支持视觉输入")
+            : QStringLiteral("当前模型未确认支持视觉输入，将使用文本证据"));
 }
 
 void AskPdfSettingsDialog::cancelProbes() {
@@ -276,6 +357,8 @@ void AskPdfSettingsDialog::refreshModels() {
     applyLabelStyle(m_serviceStatus, QStringLiteral("#8a6d3b"));
     cancelProbes();
     beginProbes(1);
+    m_visionModels.clear();
+    updateVisionCapability();
     m_probe->fetchModels(endpoint);
 }
 
@@ -317,6 +400,8 @@ void AskPdfSettingsDialog::testConnection() {
         applyLabelStyle(m_chatStatus, QStringLiteral("#8a6d3b"));
     }
 
+    m_visionModels.clear();
+    updateVisionCapability();
     m_probe->fetchModels(endpoint);
 }
 
@@ -369,6 +454,7 @@ void AskPdfSettingsDialog::onModelsFetched(const OllamaProbe::Result& result) {
         RagSettings::normalizedEndpoint(result.endpoint) != endpoint) {
         return;
     }
+    m_visionModels = result.isReady() ? result.visionModels : QStringList();
     if (result.isReady()) {
         setStatus(m_serviceStatus, result, result.message);
         if (!result.models.isEmpty()) {
@@ -379,8 +465,10 @@ void AskPdfSettingsDialog::onModelsFetched(const OllamaProbe::Result& result) {
                                  result.unknownModels);
             m_updatingModels = false;
         }
+        updateVisionCapability();
         startNextProbe();
     } else {
+        updateVisionCapability();
         setStatus(m_serviceStatus, result, {});
         abortProbeQueue(QStringLiteral("未检查：服务不可用"));
     }
@@ -424,6 +512,17 @@ void AskPdfSettingsDialog::saveSettings() {
     next.answerEnabled = m_answerCheck->isChecked();
     // The hidden version is no longer part of the embedding identity.
     next.embedVersion.clear();
+    next.hardInterceptionEnabled = m_hardInterceptionCheck->isChecked();
+    next.fullDocumentModeEnabled = m_fullDocumentCheck->isChecked();
+    next.graphExpansionEnabled = m_graphCheck->isChecked();
+    next.queryRewriteEnabled = m_rewriteCheck->isChecked();
+    next.llmQueryRewriteEnabled = m_llmRewriteCheck->isChecked();
+    next.visionAttachmentEnabled = m_visionCheck->isChecked();
+    next.chatVisionCapable = m_chatVisionCapable;
+    next.keepAlivePolicy =
+        static_cast<KeepAlivePolicy>(m_keepAliveCombo->currentData().toInt());
+    next.requestTimeoutMs = m_timeoutSpin->value();
+    next.gatingRulesPath = m_gatingRulesEdit->text();
 
     if (next.answerEnabled && next.chatModel.isEmpty()) {
         QMessageBox::warning(

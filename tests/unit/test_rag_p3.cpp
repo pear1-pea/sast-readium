@@ -35,6 +35,9 @@ private slots:
     void askPdfStatusTextCopy();
     void progressBarReflectsIndexing();
     void turnCardActions();
+    void lowConfidenceRequiresCurrentTurnApproval();
+    void turnDiagnosticsFollowModel();
+    void forceAnswerReachesWidget();
     void turnCardMarkdownAndCollapse();
     void citationPageLabels();
     void streamingHidesCitationMarkers();
@@ -416,7 +419,7 @@ private slots:
         QSignalSpy done(task, &ChatTask::completed);
         QSignalSpy uploaded(task, &ChatTask::requestUploaded);
         task->start();
-        QCOMPARE(failed.count(), 1);
+        QTRY_COMPARE(failed.count(), 1);
         QCOMPARE(done.count(), 0);
         QCOMPARE(uploaded.count(), 0);
         QVERIFY(!failed.first().at(1).toString().isEmpty());
@@ -924,6 +927,118 @@ void TestRagP3::turnCardActions() {
     QVERIFY(!stop->isVisibleTo(&card));
     retry->click();
     QCOMPARE(regenerateSpy.count(), 2);
+}
+
+void TestRagP3::lowConfidenceRequiresCurrentTurnApproval() {
+    RagConversationTurn turn;
+    turn.id = QStringLiteral("low-confidence");
+    turn.generation = 7;
+    turn.state = RagTurnState::AwaitingApproval;
+    turn.assessment.level = EvidenceConfidence::Low;
+    for (int i = 0; i < 5; ++i) {
+        RagEvidence item;
+        item.chunkId = QStringLiteral("chunk-%1").arg(i);
+        item.documentHash = QStringLiteral("document");
+        item.pageStart = item.pageEnd = i;
+        item.text = QStringLiteral("Evidence %1").arg(i);
+        turn.evidence.append(item);
+    }
+    AskPdfTurnCard card(turn);
+    auto* force = card.findChild<QPushButton*>("turnForceAnswerButton");
+    auto* candidates = card.findChild<QListWidget*>("turnCandidateList");
+    auto* citations = card.findChild<QListWidget*>("turnCitationList");
+    auto* status = card.findChild<QLabel*>("turnStatus");
+    QVERIFY(force);
+    QVERIFY(candidates);
+    QVERIFY(citations);
+    QVERIFY(status);
+    QVERIFY(status->text().contains(QStringLiteral("已暂停回答")));
+    QVERIFY(force->isVisibleTo(&card));
+    QCOMPARE(candidates->count(), 3);
+    QVERIFY(candidates->item(0)->text().contains(QStringLiteral("第 1 页")));
+    QVERIFY(candidates->item(0)->text().contains(QStringLiteral("Evidence 0")));
+    QCOMPARE(citations->count(), 0);
+    QSignalSpy approval(&card, &AskPdfTurnCard::forceAnswerRequested);
+    QSignalSpy navigation(&card, &AskPdfTurnCard::citationActivated);
+    candidates->itemClicked(candidates->item(1));
+    QCOMPARE(navigation.count(), 1);
+    QCOMPARE(navigation.first().first().toString(), QStringLiteral("chunk-1"));
+    force->click();
+    force->click();
+    QCOMPARE(approval.count(), 1);
+    QCOMPARE(approval.first().at(0).toString(), turn.id);
+    QCOMPARE(approval.first().at(1).toULongLong(), turn.generation);
+    QVERIFY(!force->isEnabled());
+    card.setTurn(turn);
+    QVERIFY(!force->isEnabled());
+    ++turn.generation;
+    card.setTurn(turn);
+    QVERIFY(force->isEnabled());
+    turn.state = RagTurnState::Generating;
+    card.setTurn(turn);
+    QVERIFY(!force->isVisibleTo(&card));
+    QVERIFY(!candidates->isVisibleTo(&card));
+    turn.state = RagTurnState::AwaitingApproval;
+    turn.evidence.clear();
+    card.setTurn(turn);
+    QVERIFY(!force->isVisibleTo(&card));
+    QVERIFY(!candidates->isVisibleTo(&card));
+    force->click();
+    QCOMPARE(approval.count(), 1);
+}
+
+void TestRagP3::turnDiagnosticsFollowModel() {
+    RagConversationTurn turn;
+    turn.id = QStringLiteral("diagnostics");
+    turn.state = RagTurnState::Ready;
+    turn.mode = RetrievalMode::FullDocument;
+    turn.answerText = QStringLiteral("A citation-free answer");
+    turn.unverifiedAnswer = true;
+    turn.imageFallbackReason =
+        QStringLiteral("模型不支持页面图像，本次使用文本证据");
+    RagEvidence evidence;
+    evidence.chunkId = QStringLiteral("chunk");
+    evidence.text = QStringLiteral("evidence");
+    turn.evidence = {evidence};
+    AskPdfTurnCard card(turn);
+    auto* label = card.findChild<QLabel*>("turnDiagnostics");
+    QVERIFY(label);
+    QVERIFY(label->text().contains(QStringLiteral("全文模式")));
+    QVERIFY(label->text().contains(QStringLiteral("未附有效引用")));
+    QVERIFY(label->text().contains(turn.imageFallbackReason));
+    turn.mode = RetrievalMode::HybridSearch;
+    turn.assessment.level = EvidenceConfidence::Low;
+    turn.unverifiedAnswer = false;
+    turn.imageFallbackReason.clear();
+    card.setTurn(turn);
+    QVERIFY(label->text().contains(QStringLiteral("相关性：低")));
+    QVERIFY(!label->text().contains(QStringLiteral("全文模式")));
+    QVERIFY(!label->text().contains(QStringLiteral("未附有效引用")));
+    QVERIFY(!label->text().contains(QStringLiteral("模型不支持")));
+    auto* force = card.findChild<QPushButton*>("turnForceAnswerButton");
+    QVERIFY(!force->isVisibleTo(&card));
+}
+
+void TestRagP3::forceAnswerReachesWidget() {
+    RagConversationModel model;
+    RagConversationTurn turn;
+    turn.id = QStringLiteral("widget-approval");
+    turn.generation = 42;
+    turn.state = RagTurnState::AwaitingApproval;
+    RagEvidence evidence;
+    evidence.chunkId = QStringLiteral("evidence");
+    evidence.text = QStringLiteral("Some evidence");
+    turn.evidence = {evidence};
+    model.appendTurn(turn);
+    AskPdfWidget widget;
+    widget.setConversationModel(&model);
+    QSignalSpy approval(&widget, &AskPdfWidget::forceAnswerRequested);
+    auto* force = widget.findChild<QPushButton*>("turnForceAnswerButton");
+    QVERIFY(force);
+    force->click();
+    QCOMPARE(approval.count(), 1);
+    QCOMPARE(approval.first().at(0).toString(), turn.id);
+    QCOMPARE(approval.first().at(1).toULongLong(), turn.generation);
 }
 
 void TestRagP3::turnCardMarkdownAndCollapse() {

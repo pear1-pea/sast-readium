@@ -87,6 +87,8 @@ AskPdfTurnCard* AskPdfConversationView::createCard(int row) {
             &AskPdfConversationView::copyRequested);
     connect(card, &AskPdfTurnCard::regenerateRequested, this,
             &AskPdfConversationView::regenerateRequested);
+    connect(card, &AskPdfTurnCard::forceAnswerRequested, this,
+            &AskPdfConversationView::forceAnswerRequested);
     connect(card, &AskPdfTurnCard::stopRequested, this,
             &AskPdfConversationView::stopRequested);
     connect(card, &AskPdfTurnCard::citationActivated, this,

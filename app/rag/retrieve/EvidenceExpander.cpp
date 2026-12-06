@@ -1,5 +1,7 @@
 #include "EvidenceExpander.h"
 
+#include <QSet>
+
 #include <algorithm>
 #include <climits>
 
@@ -162,12 +164,52 @@ QVector<RagEvidence> mergeRangesWithBudget(const QVector<RagEvidence>& evidence,
 QVector<RagEvidence> EvidenceExpander::expand(
     const QVector<RagEvidence>& evidence, const RagIndexStore& store,
     const DocumentKey& document, const EvidenceExpansion& options,
-    QString* error) {
+    QString* error, const RagCancellationToken* cancellation) {
     if (error)
         error->clear();
+    auto cancelled = [&]() {
+        if (!cancellation || !cancellation->isCancelled())
+            return false;
+        if (error)
+            *error = QStringLiteral("Evidence expansion cancelled");
+        return true;
+    };
+    if (cancelled())
+        return {};
+    QVector<RagEvidence> graphEvidence;
+    QSet<QString> knownIds;
+    QSet<QString> graphIds;
+    for (const auto& item : evidence)
+        knownIds.insert(item.chunkId);
+    if (options.graphEnabled) {
+        for (const auto& anchor : evidence) {
+            if (cancelled())
+                return {};
+            if (graphEvidence.size() >=
+                qBound(0, options.maxTotalGraphExpandedChunks, 4))
+                break;
+            const auto linked = store.linkedEvidence(
+                document, anchor, qBound(0, options.maxLinksPerHit, 2), error);
+            if (error && !error->isEmpty())
+                return {};
+            for (const auto& item : linked) {
+                if (graphEvidence.size() >=
+                    qBound(0, options.maxTotalGraphExpandedChunks, 4))
+                    break;
+                if (knownIds.contains(item.chunkId) ||
+                    item.text.size() > options.maxCharacters)
+                    continue;
+                knownIds.insert(item.chunkId);
+                graphIds.insert(item.chunkId);
+                graphEvidence.append(item);
+            }
+        }
+    }
     QVector<RagEvidence> expanded;
     expanded.reserve(evidence.size());
     for (const RagEvidence& anchor : evidence) {
+        if (cancelled())
+            return {};
         if (anchor.chunkId.isEmpty() ||
             anchor.documentHash != document.contentHash) {
             expanded.append(anchor);
@@ -181,6 +223,10 @@ QVector<RagEvidence> EvidenceExpander::expand(
         if (error && !error->isEmpty())
             return {};
         for (const RagEvidence& neighbour : neighbours) {
+            if (cancelled())
+                return {};
+            if (graphIds.contains(neighbour.chunkId))
+                continue;
             if (!options.allowAdjacentPage &&
                 neighbour.pageStart != anchor.pageStart)
                 continue;
@@ -199,8 +245,13 @@ QVector<RagEvidence> EvidenceExpander::expand(
         QVector<RagEvidence> merged = mergeRanges(group);
         expanded += merged;
     }
+    if (cancelled())
+        return {};
     QVector<RagEvidence> result =
         mergeRangesWithBudget(expanded, options.maxCharacters);
+    // Graph targets retain their own citation identity and source locations.
+    // Append after local range merging so remote evidence can never be glued.
+    result += graphEvidence;
     std::stable_sort(result.begin(), result.end(),
                      [](const RagEvidence& a, const RagEvidence& b) {
                          const int rankA = a.rank < 0 ? INT_MAX : a.rank;

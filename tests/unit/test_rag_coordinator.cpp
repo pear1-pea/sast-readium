@@ -4,6 +4,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFont>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QMutex>
 #include <QPageSize>
 #include <QPainter>
@@ -13,6 +15,8 @@
 #include <QSignalSpy>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 
@@ -29,6 +33,7 @@
 #include "rag/domain/RagConversation.h"
 #include "rag/extract/PdfTextExtractor.h"
 #include "rag/index/RagIndexStore.h"
+#include "rag/retrieve/RetrievalGating.h"
 #include "rag_test_identity.h"
 
 namespace {
@@ -62,6 +67,7 @@ private:
 struct FakeChatState {
     QPointer<FakeChatTask> task;
     Rag::ChatRequest lastRequest;
+    int requestCount = 0;
 };
 
 class FakeChatProvider : public Rag::ChatProvider {
@@ -74,6 +80,7 @@ public:
         auto* task = new FakeChatTask(parent);
         m_state->task = task;
         m_state->lastRequest = request;
+        ++m_state->requestCount;
         return task;
     }
 
@@ -164,6 +171,18 @@ private:
     Rag::RagEmbeddingIdentity m_identity;
     std::shared_ptr<GatedEmbeddingState> m_state;
 };
+
+bool waitUntil(const std::function<bool()>& predicate, int timeoutMs = 20000) {
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        if (predicate())
+            return true;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QTest::qWait(10);
+    }
+    return predicate();
+}
 
 struct IndexCounters {
     std::atomic_int identify{0};
@@ -339,6 +358,7 @@ Rag::RagSettings settingsWith(QString chatModel, bool answerEnabled,
     settings.answerEnabled = answerEnabled;
     settings.embedModel = std::move(embedModel);
     settings.embedVersion = std::move(embedVersion);
+    settings.fullDocumentModeEnabled = false;
     return settings;
 }
 
@@ -385,6 +405,14 @@ private slots:
     void restoredConversationNewModelStartsNewEpoch();
     void jsonConversationStoreRoundTrip();
     void embeddingFailureKeepsLexicalEvidence();
+    void fullDocumentRoutingIncludesAllChunks();
+    void lowConfidenceWaitsForSingleForce();
+    void requestDeadlineFailsActiveTurn();
+    void awaitingApprovalOutlivesRequestDeadline();
+    void rewriteKeepsPrimaryEvidenceWhenAlternateIsEmpty();
+    void invalidGatingRulesAreReportedOnTurn();
+    void failedVisionProbeKeepsTextOnly_data();
+    void failedVisionProbeKeepsTextOnly();
     void embeddingResolutionFailureKeepsLexicalEvidence();
     void embeddingDigestChangeRebuildsVectors();
     void embeddingModelChangeDuringBuildFails();
@@ -927,6 +955,12 @@ void TestRagCoordinator::embeddingFailureKeepsLexicalEvidence() {
     QVERIFY(found.first().text.contains("alpha"));
     QCOMPARE(coordinator.currentSnapshot().embeddingState,
              Rag::RagEmbeddingState::Failed);
+    const auto& assessment =
+        coordinator.currentConversationModel()->turns().last().assessment;
+    QCOMPARE(assessment.bucketKey,
+             Rag::RetrievalGating::bucketKey(QStringLiteral("en"), {}, {}));
+    QVERIFY(assessment.retrievalSignals.vectorConfigured);
+    QVERIFY(!assessment.retrievalSignals.vectorAvailable);
 }
 
 void TestRagCoordinator::zeroEvidenceDoesNotGenerateAnswer() {
@@ -2488,10 +2522,11 @@ void TestRagCoordinator::regenerateRejectsStaleGeneration() {
 
     fake->task = nullptr;
     coordinator.regenerateTurn(turnId);
-    QVERIFY(waitFor([&fake]() { return !fake->task.isNull(); }));
-
+    // Deliver the old callback while the replacement request is preparing,
+    // before deferred deletion destroys the cancelled task.
     QVERIFY(stale);
     stale->fail(QStringLiteral("stale failure"));
+    QVERIFY(waitFor([&fake]() { return !fake->task.isNull(); }));
     QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
 
     const auto* current = coordinator.currentConversationModel();
@@ -2891,6 +2926,429 @@ void TestRagCoordinator::restoredConversationNewModelStartsNewEpoch() {
     fake->task->finish(QStringLiteral("new answer"));
 }
 
+void TestRagCoordinator::fullDocumentRoutingIncludesAllChunks() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf = directory.filePath(QStringLiteral("full.pdf"));
+    QPdfWriter writer(pdf);
+    writer.setPageSize(QPageSize(QPageSize::A4));
+    writer.setResolution(72);
+    QPainter painter(&writer);
+    painter.setFont(QFont(QStringLiteral("Helvetica"), 12));
+    for (int page = 0; page < 3; ++page) {
+        if (page > 0)
+            writer.newPage();
+        painter.drawText(QRectF(40, 40, 520, 700),
+                         Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                         QStringLiteral("section %1 ").arg(page) +
+                             QStringLiteral("alpha evidence ").repeated(40));
+    }
+    painter.end();
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.fullDocumentModeEnabled = true;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    coordinator.askQuestion(QStringLiteral("alpha"), 10);
+    QVERIFY(waitUntil([&fake]() { return fake->task != nullptr; }));
+    QCOMPARE(fake->lastRequest.mode, Rag::RetrievalMode::FullDocument);
+    QVERIFY(fake->lastRequest.evidence.size() > 1);
+    QCOMPARE(fake->lastRequest.evidence.size(),
+             coordinator.currentSnapshot().chunkCount);
+    QVERIFY(fake->lastRequest.conversation.isEmpty());
+    fake->task->finish(QStringLiteral("full answer"));
+    QVERIFY(waitUntil([&coordinator]() {
+        const auto* conversation = coordinator.currentConversationModel();
+        return conversation && conversation->count() == 1 &&
+               conversation->turns().first().state == Rag::RagTurnState::Ready;
+    }));
+}
+
+void TestRagCoordinator::lowConfidenceWaitsForSingleForce() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("weak.pdf")),
+                 QStringLiteral("alpha evidence only for the weak query"));
+
+    Rag::GatingBucketRule rule = Rag::RetrievalGating::defaultBucket(
+        QStringLiteral("en"), QString(), QStringLiteral("1"));
+    rule.lexicalRule = {true, true, 0.9, std::nullopt};
+    rule.validationPassed = true;
+    rule.calibrationDataset = QStringLiteral("calibration");
+    rule.validationDataset = QStringLiteral("validation");
+    const QString rulesPath = directory.filePath(QStringLiteral("rules.json"));
+    QFile rulesFile(rulesPath);
+    QVERIFY(rulesFile.open(QIODevice::WriteOnly));
+    QJsonArray buckets;
+    for (const auto& language : {QStringLiteral("en"), QStringLiteral("zh")}) {
+        for (const auto& model : {QString(), QStringLiteral("fixture-embed")}) {
+            auto entry = rule;
+            entry.bucketKey = Rag::RetrievalGating::bucketKey(
+                language, model, QStringLiteral("1"));
+            buckets.append(
+                QJsonObject{{QStringLiteral("rule"),
+                             Rag::RetrievalGating::rulesToJson(entry)}});
+        }
+    }
+    rulesFile.write(
+        QJsonDocument(QJsonObject{{"schema_version", 3}, {"buckets", buckets}})
+            .toJson(QJsonDocument::Compact));
+    rulesFile.close();
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.gatingRulesPath = rulesPath;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    coordinator.askQuestion(QStringLiteral("alpha beta"), 10);
+    auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(conversation != nullptr);
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->count() == 1 &&
+               conversation->turns().first().state ==
+                   Rag::RagTurnState::AwaitingApproval;
+    }));
+    QVERIFY(fake->task.isNull());
+    const Rag::RagConversationTurn turn = conversation->turns().first();
+    QVERIFY(!turn.evidence.isEmpty());
+    QCOMPARE(turn.assessment.level, Rag::EvidenceConfidence::Low);
+    QVERIFY(turn.assessment.hardInterceptionAllowed);
+
+    coordinator.forceAnswer(turn.id, turn.generation + 7);
+    QVERIFY(fake->task.isNull());
+    coordinator.forceAnswer(turn.id, turn.generation);
+    QVERIFY(waitUntil([&fake]() { return fake->task != nullptr; }));
+    coordinator.forceAnswer(turn.id, turn.generation);
+    QTest::qWait(50);
+    QCOMPARE(fake->requestCount, 1);
+    fake->task->finish(QStringLiteral("forced answer"));
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->turns().first().state == Rag::RagTurnState::Ready;
+    }));
+}
+
+void TestRagCoordinator::requestDeadlineFailsActiveTurn() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("deadline.pdf")),
+                 QStringLiteral("alpha evidence for the deadline query"));
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.requestTimeoutMs = 800;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    coordinator.askQuestion(QStringLiteral("alpha"), 10);
+    QVERIFY(waitUntil([&fake]() { return fake->task != nullptr; }, 10000));
+    auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(waitUntil(
+        [conversation]() {
+            if (!conversation || conversation->count() == 0)
+                return false;
+            const auto* turn =
+                conversation->turn(conversation->turns().first().id);
+            return turn && turn->state == Rag::RagTurnState::Failed &&
+                   turn->failure == Rag::RagChatFailure::Timeout;
+        },
+        8000));
+}
+
+void TestRagCoordinator::awaitingApprovalOutlivesRequestDeadline() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("approval-deadline.pdf")),
+                 QStringLiteral("alpha evidence only for the weak query"));
+
+    Rag::GatingBucketRule rule = Rag::RetrievalGating::defaultBucket(
+        QStringLiteral("en"), QString(), QStringLiteral("1"));
+    rule.lexicalRule = {true, true, 0.9, std::nullopt};
+    rule.validationPassed = true;
+    rule.calibrationDataset = QStringLiteral("calibration");
+    rule.validationDataset = QStringLiteral("validation");
+    const QString rulesPath = directory.filePath(QStringLiteral("rules.json"));
+    QFile rulesFile(rulesPath);
+    QVERIFY(rulesFile.open(QIODevice::WriteOnly));
+    rulesFile.write(QJsonDocument(Rag::RetrievalGating::rulesToJson(rule))
+                        .toJson(QJsonDocument::Compact));
+    rulesFile.close();
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.gatingRulesPath = rulesPath;
+    settings.requestTimeoutMs = 400;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    coordinator.askQuestion(QStringLiteral("alpha beta"), 10);
+    auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(conversation != nullptr);
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->count() == 1 &&
+               conversation->turns().first().state ==
+                   Rag::RagTurnState::AwaitingApproval;
+    }));
+
+    // Wait past the original deadline while the approval prompt is open.
+    QTest::qWait(900);
+    const Rag::RagConversationTurn turn = conversation->turns().first();
+    QCOMPARE(turn.state, Rag::RagTurnState::AwaitingApproval);
+    QCOMPARE(turn.failure, Rag::RagChatFailure::None);
+
+    coordinator.forceAnswer(turn.id, turn.generation);
+    QVERIFY(waitUntil([&fake]() { return fake->task != nullptr; }));
+    fake->task->finish(QStringLiteral("forced answer"));
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->turns().first().state == Rag::RagTurnState::Ready;
+    }));
+}
+
+void TestRagCoordinator::rewriteKeepsPrimaryEvidenceWhenAlternateIsEmpty() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("rewrite.pdf")),
+                 QStringLiteral("deadline evidence only"));
+
+    Rag::GatingBucketRule rule = Rag::RetrievalGating::defaultBucket(
+        QStringLiteral("en"), QString(), QStringLiteral("1"));
+    rule.lexicalRule = {true, true, 0.9, std::nullopt};
+    rule.validationPassed = true;
+    rule.calibrationDataset = QStringLiteral("calibration");
+    rule.validationDataset = QStringLiteral("validation");
+    const QString rulesPath = directory.filePath(QStringLiteral("rules.json"));
+    QFile rulesFile(rulesPath);
+    QVERIFY(rulesFile.open(QIODevice::WriteOnly));
+    rulesFile.write(QJsonDocument(Rag::RetrievalGating::rulesToJson(rule))
+                        .toJson(QJsonDocument::Compact));
+    rulesFile.close();
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.gatingRulesPath = rulesPath;
+    settings.queryRewriteEnabled = true;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    // The alternate query "due date alpha" finds nothing; the primary hit must
+    // survive and still reach the low-confidence approval gate.
+    coordinator.askQuestion(QStringLiteral("deadline alpha"), 10);
+    auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(conversation != nullptr);
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->count() == 1 &&
+               conversation->turns().first().state ==
+                   Rag::RagTurnState::AwaitingApproval;
+    }));
+    const Rag::RagConversationTurn turn = conversation->turns().first();
+    QVERIFY(!turn.evidence.isEmpty());
+    QCOMPARE(turn.retrievalAttempts, 2);
+    QCOMPARE(turn.assessment.level, Rag::EvidenceConfidence::Low);
+}
+
+void TestRagCoordinator::invalidGatingRulesAreReportedOnTurn() {
+    qunsetenv("READIUM_OLLAMA_EMBED_MODEL");
+    qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
+
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const QString pdf =
+        writePdf(directory.filePath(QStringLiteral("invalid-rules.pdf")),
+                 QStringLiteral("alpha evidence"));
+    const QString rulesPath = directory.filePath(QStringLiteral("rules.json"));
+    QFile rulesFile(rulesPath);
+    QVERIFY(rulesFile.open(QIODevice::WriteOnly));
+    rulesFile.write("{not json");
+    rulesFile.close();
+
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagSettings settings = settingsWith(QStringLiteral("fake-chat"), true);
+    settings.gatingRulesPath = rulesPath;
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath(QStringLiteral("rag.sqlite")), nullptr,
+        [fake]() -> std::unique_ptr<Rag::ChatProvider> {
+            return std::make_unique<FakeChatProvider>(fake);
+        },
+        {}, settings);
+
+    QSignalSpy opened(&model, &DocumentModel::documentOpened);
+    QVERIFY(model.openFromFile(pdf));
+    QTRY_COMPARE_WITH_TIMEOUT(opened.count(), 1, 20000);
+    QVERIFY(waitUntil(
+        [&coordinator]() { return coordinator.currentSnapshot().isReady(); }));
+
+    coordinator.askQuestion(QStringLiteral("alpha"), 10);
+    QVERIFY(waitUntil([&fake]() { return fake->task != nullptr; }));
+    auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(conversation != nullptr);
+    const Rag::RagConversationTurn turn = conversation->turns().first();
+    QVERIFY(turn.warningReason.contains(QStringLiteral("校准规则")));
+    fake->task->finish(QStringLiteral("answer"));
+    QVERIFY(waitUntil([conversation]() {
+        return conversation->turns().first().state == Rag::RagTurnState::Ready;
+    }));
+}
+
+void TestRagCoordinator::failedVisionProbeKeepsTextOnly_data() {
+    QTest::addColumn<bool>("probeFails");
+    QTest::addColumn<bool>("fullDocument");
+    QTest::newRow("hybrid-text-model") << false << false;
+    QTest::newRow("hybrid-probe-error") << true << false;
+    QTest::newRow("full-text-model") << false << true;
+    QTest::newRow("full-probe-error") << true << true;
+}
+
+void TestRagCoordinator::failedVisionProbeKeepsTextOnly() {
+    QFETCH(bool, probeFails);
+    QFETCH(bool, fullDocument);
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost));
+    int probeRequests = 0;
+    connect(&server, &QTcpServer::newConnection, this, [&]() {
+        auto* socket = server.nextPendingConnection();
+        connect(socket, &QTcpSocket::disconnected, socket,
+                &QObject::deleteLater);
+        connect(socket, &QTcpSocket::readyRead, socket, [&, socket]() {
+            const auto buffer =
+                socket->property("buffer").toByteArray() + socket->readAll();
+            socket->setProperty("buffer", buffer);
+            if (socket->property("responded").toBool() ||
+                !buffer.contains("\r\n\r\n"))
+                return;
+            socket->setProperty("responded", true);
+            ++probeRequests;
+            const QByteArray body =
+                probeFails ? QByteArray("{\"error\":\"vision probe failed\"}")
+                           : QByteArray("{\"capabilities\":[\"completion\"]}");
+            const QByteArray status =
+                probeFails ? "500 Internal Server Error" : "200 OK";
+            socket->write(
+                "HTTP/1.1 " + status +
+                "\r\nContent-Type: application/json\r\nContent-Length: " +
+                QByteArray::number(body.size()) +
+                "\r\nConnection: close\r\n\r\n" + body);
+            socket->disconnectFromHost();
+        });
+    });
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    const auto pdf =
+        writePdf(directory.filePath("vision.pdf"), "alpha evidence");
+    auto settings = settingsWith("fake-chat", true);
+    settings.fullDocumentModeEnabled = fullDocument;
+    settings.visionAttachmentEnabled = true;
+    settings.chatVisionCapable = true;
+    settings.endpoint =
+        QStringLiteral("http://127.0.0.1:%1").arg(server.serverPort());
+    DocumentModel model;
+    auto fake = std::make_shared<FakeChatState>();
+    Rag::RagDocumentCoordinator coordinator(
+        &model, directory.filePath("rag.sqlite"), nullptr,
+        [fake]() { return std::make_unique<FakeChatProvider>(fake); }, {},
+        settings);
+    QVERIFY(model.openFromFile(pdf));
+    QVERIFY(
+        waitUntil([&]() { return coordinator.currentSnapshot().isReady(); }));
+    coordinator.askQuestion("alpha");
+    QVERIFY(waitUntil([&]() { return fake->task != nullptr; }));
+    QCOMPARE(probeRequests, 1);
+    QVERIFY(fake->lastRequest.images.isEmpty());
+    QVERIFY(!fake->lastRequest.evidence.isEmpty());
+    const auto* conversation = coordinator.currentConversationModel();
+    QVERIFY(conversation);
+    const auto reason = conversation->turns().first().imageFallbackReason;
+    if (probeFails)
+        QVERIFY2(reason.contains("vision probe failed"), qPrintable(reason));
+    else
+        QCOMPARE(reason, QStringLiteral("当前模型未确认支持视觉输入"));
+
+    fake->task->finish("answer");
+    const auto turnId = conversation->turns().first().id;
+    const int requestsBefore = fake->requestCount;
+    coordinator.regenerateTurn(turnId);
+    coordinator.stopActiveTurn();
+    QTest::qWait(100);
+    QCOMPARE(fake->requestCount, requestsBefore);
+    QCOMPARE(conversation->turns().first().state, Rag::RagTurnState::Cancelled);
+}
+
 void TestRagCoordinator::jsonConversationStoreRoundTrip() {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
@@ -2905,6 +3363,7 @@ void TestRagCoordinator::jsonConversationStoreRoundTrip() {
     turn.answerText = QStringLiteral("answer");
     turn.answerMarkdown = QStringLiteral("answer [1](readium-cite:chunk_1)");
     turn.state = Rag::RagTurnState::Ready;
+    turn.estimatedInputTokens = 4321;
     Rag::RagCitation citation;
     citation.chunkId = QStringLiteral("chunk_1");
     citation.pageStart = 2;
@@ -2952,6 +3411,8 @@ void TestRagCoordinator::jsonConversationStoreRoundTrip() {
              QStringLiteral("chunk_1"));
     QCOMPARE(loaded.turns.first().evidence.first().locations.size(), 1);
     QCOMPARE(loaded.turns.first().state, Rag::RagTurnState::Ready);
+    QVERIFY(loaded.turns.first().estimatedInputTokens.has_value());
+    QCOMPARE(*loaded.turns.first().estimatedInputTokens, qint64(4321));
     QVERIFY(loaded.turns.first().evidenceComplete);
 
     Rag::JsonConversationStore reopened(path);
@@ -2960,6 +3421,8 @@ void TestRagCoordinator::jsonConversationStoreRoundTrip() {
     QCOMPARE(restored.historyEpoch, quint64(3));
     QCOMPARE(restored.chatModel, QStringLiteral("fake-chat"));
     QVERIFY(!restored.turns.first().evidenceComplete);
+    QVERIFY(restored.turns.first().estimatedInputTokens.has_value());
+    QCOMPARE(*restored.turns.first().estimatedInputTokens, qint64(4321));
     reopened.remove(QStringLiteral("doc"));
     QVERIFY(reopened.load(QStringLiteral("doc")).turns.isEmpty());
 }

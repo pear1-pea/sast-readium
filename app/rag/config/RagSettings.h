@@ -12,7 +12,8 @@ namespace Rag {
 /**
  * Local Ollama configuration for Ask PDF.
  *
- * Values are stored below the `rag/ollama/` keys. Environment variables are
+ * Values are stored below `rag/` (legacy model keys use `rag/ollama/`).
+ * Environment variables are
  * only used once, when the settings have never been migrated: the migrated
  * values are written back (including empty ones) so later environment changes
  * cannot silently re-enable a capability the user turned off.
@@ -24,6 +25,16 @@ struct RagSettings {
     QString embedVersion;
     QString chatModel;
     bool answerEnabled = false;
+    bool hardInterceptionEnabled = true;
+    bool fullDocumentModeEnabled = true;
+    bool graphExpansionEnabled = true;
+    bool queryRewriteEnabled = false;
+    bool visionAttachmentEnabled = false;
+    bool llmQueryRewriteEnabled = false;
+    bool chatVisionCapable = false;
+    int requestTimeoutMs = 120000;
+    KeepAlivePolicy keepAlivePolicy = KeepAlivePolicy::FollowServerDefault;
+    QString gatingRulesPath;
 
     static const QString& defaultEndpoint();
 

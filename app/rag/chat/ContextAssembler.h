@@ -33,7 +33,12 @@ public:
                                         const QVector<RagEvidence>& evidence,
                                         const QStringList& conversation,
                                         const ChatBudget& budget = {});
+    static ChatRequest assembleFullDocument(
+        const QString& question, const QVector<RagEvidence>& evidence,
+        const QStringList& conversation, const ChatBudget& budget = {},
+        const RagCancellationToken* cancellation = nullptr);
     static QJsonArray messages(const ChatRequest& request);
+    static void fitImagesToBudget(ChatRequest& request);
     /** Serialized evidence block exactly as sent inside the user message. */
     static QString evidenceBlock(const RagEvidence& item);
     // UTF-8 byte estimate with message overhead, not a model tokenizer.

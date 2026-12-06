@@ -242,6 +242,8 @@ AskPdfWidget::AskPdfWidget(QWidget* parent) : QWidget(parent) {
             });
     connect(m_conversation, &AskPdfConversationView::regenerateRequested, this,
             &AskPdfWidget::regenerateTurnRequested);
+    connect(m_conversation, &AskPdfConversationView::forceAnswerRequested, this,
+            &AskPdfWidget::forceAnswerRequested);
     connect(m_conversation, &AskPdfConversationView::stopRequested, this,
             &AskPdfWidget::stopGenerationRequested);
     connect(m_conversation, &AskPdfConversationView::citationActivated, this,

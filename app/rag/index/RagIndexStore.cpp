@@ -15,12 +15,13 @@
 #include <QSqlQuery>
 #include <QStringList>
 #include <QUuid>
+#include <algorithm>
 #include <cmath>
 
 namespace Rag {
 namespace {
 
-constexpr int kSchemaVersion = 7;
+constexpr int kSchemaVersion = 8;
 
 QString databaseError(const QSqlQuery& query) {
     return query.lastError().text();
@@ -189,7 +190,7 @@ void appendTerm(QStringList* terms, QSet<QString>* seen, const QString& term) {
     terms->append(term);
 }
 
-QStringList queryTermsFor(const QString& query) {
+QStringList makeQueryTerms(const QString& query) {
     QStringList terms;
     QSet<QString> seen;
     QString cjkRun;
@@ -355,7 +356,9 @@ bool RagIndexStore::createSchema(QString* error) {
                        "modified_time TEXT NOT NULL,"
                        "page_count INTEGER NOT NULL,"
                        "extractor_policy TEXT NOT NULL DEFAULT '',"
-                       "chunker_policy TEXT NOT NULL DEFAULT ''"
+                       "chunker_policy TEXT NOT NULL DEFAULT '',"
+                       "index_build_id TEXT NOT NULL DEFAULT '',"
+                       "link_policy TEXT NOT NULL DEFAULT ''"
                        ")"),
         QStringLiteral(
             "CREATE TABLE IF NOT EXISTS document_paths ("
@@ -391,7 +394,22 @@ bool RagIndexStore::createSchema(QString* error) {
             "text,"
             "tokenize='unicode61'"
             ")"),
-        QStringLiteral("SELECT 1")};
+        QStringLiteral("SELECT 1"),
+        QStringLiteral("CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_doc_chunk "
+                       "ON chunks(document_hash, chunk_id)"),
+        QStringLiteral(
+            "CREATE TABLE IF NOT EXISTS chunk_links ("
+            "document_hash TEXT NOT NULL, src_chunk_id TEXT NOT NULL, "
+            "dst_chunk_id TEXT NOT NULL, link_type TEXT NOT NULL, "
+            "weight REAL NOT NULL, "
+            "PRIMARY KEY(document_hash, src_chunk_id, dst_chunk_id, "
+            "link_type), "
+            "FOREIGN KEY(document_hash, src_chunk_id) "
+            "REFERENCES chunks(document_hash, chunk_id) ON DELETE CASCADE, "
+            "FOREIGN KEY(document_hash, dst_chunk_id) "
+            "REFERENCES chunks(document_hash, chunk_id) ON DELETE CASCADE)"),
+        QStringLiteral("CREATE INDEX IF NOT EXISTS idx_chunk_links_src "
+                       "ON chunk_links(document_hash, src_chunk_id)")};
 
     for (const QString& statement : statements) {
         QSqlQuery query(m_database);
@@ -518,11 +536,7 @@ bool RagIndexStore::initializeSchema(QString* error) {
     const bool hasDocuments = tableQuery.next();
     tableQuery.finish();
 
-    if (!hasDocuments) {
-        if (!createSchema(error)) {
-            return false;
-        }
-    } else {
+    if (hasDocuments) {
         QSqlQuery columnsQuery(m_database);
         if (!columnsQuery.exec(
                 QStringLiteral("PRAGMA table_info(documents)"))) {
@@ -543,21 +557,27 @@ bool RagIndexStore::initializeSchema(QString* error) {
                 return false;
             }
         }
-        if (!createSchema(error)) {
-            return false;
-        }
     }
 
-    if (!ensureChunkerPolicyColumn(error)) {
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    if (!createSchema(error) || !ensureChunkerPolicyColumn(error) ||
+        !ensureGraphColumns(error)) {
+        m_database.rollback();
         return false;
     }
     if (!ensureExtractorPolicyColumn(error)) {
+        m_database.rollback();
         return false;
     }
     if (!ensureExtractionCoverageColumn(error)) {
+        m_database.rollback();
         return false;
     }
     if (version < 6 && !migrateVectorIdentitySchema(error)) {
+        m_database.rollback();
         return false;
     }
 
@@ -565,6 +585,12 @@ bool RagIndexStore::initializeSchema(QString* error) {
     if (!setVersion.exec(
             QStringLiteral("PRAGMA user_version = %1").arg(kSchemaVersion))) {
         setError(error, databaseError(setVersion));
+        m_database.rollback();
+        return false;
+    }
+    if (!m_database.commit()) {
+        setError(error, databaseError(m_database));
+        m_database.rollback();
         return false;
     }
     return true;
@@ -595,6 +621,8 @@ bool RagIndexStore::deleteContentForHash(const QString& documentHash,
         return false;
     }
     const QStringList statements = {
+        QStringLiteral("DELETE FROM chunk_links WHERE document_hash = ?"),
+        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks_fts WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM document_paths WHERE document_hash = ?"),
@@ -699,12 +727,8 @@ bool RagIndexStore::migrateVectorIdentitySchema(QString* error) {
     // Schema v5 stored vectors without a build/publish boundary. Those rows
     // cannot be distinguished from an interrupted build, so they are dropped.
     // Text, chunks, FTS, paths and conversations are untouched.
-    // Called from initializeSchema() while it holds the write mutex and has
-    // foreign keys disabled.
-    if (!m_database.transaction()) {
-        setError(error, databaseError(m_database));
-        return false;
-    }
+    // Called from initializeSchema() while it holds the write mutex and the
+    // schema transaction; this function must not start its own.
     const QStringList statements = {
         QStringLiteral("DROP TABLE IF EXISTS chunk_vectors"),
         QStringLiteral("DROP TABLE IF EXISTS document_vector_state"),
@@ -766,15 +790,9 @@ bool RagIndexStore::migrateVectorIdentitySchema(QString* error) {
     for (const QString& sql : statements) {
         QSqlQuery query(m_database);
         if (!query.exec(sql)) {
-            m_database.rollback();
             setError(error, databaseError(query));
             return false;
         }
-    }
-    if (!m_database.commit()) {
-        setError(error, databaseError(m_database));
-        m_database.rollback();
-        return false;
     }
     return true;
 }
@@ -909,6 +927,8 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
         return false;
     }
     const QStringList clearStatements = {
+        QStringLiteral("DELETE FROM chunk_links WHERE document_hash = ?"),
+        QStringLiteral("DELETE FROM chunk_vectors WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks_fts WHERE document_hash = ?"),
         QStringLiteral("DELETE FROM chunks WHERE document_hash = ?")};
     for (const QString& sql : clearStatements) {
@@ -944,7 +964,8 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
     updateDocument.prepare(QStringLiteral(
         "UPDATE documents SET file_size = ?, modified_time = ?, "
         "page_count = ?, extractor_policy = ?, "
-        "chunker_policy = ?, limited_pages_json = ? WHERE document_hash = ?"));
+        "chunker_policy = ?, limited_pages_json = ?, index_build_id = ?, "
+        "link_policy = '' WHERE document_hash = ?"));
     updateDocument.addBindValue(document.fileSize);
     updateDocument.addBindValue(modifiedTime);
     updateDocument.addBindValue(document.pageCount);
@@ -955,6 +976,8 @@ bool RagIndexStore::replaceDocument(const DocumentKey& document,
             ? QString::fromUtf8(
                   QJsonDocument(limitedPages).toJson(QJsonDocument::Compact))
             : QString());
+    updateDocument.addBindValue(
+        QUuid::createUuid().toString(QUuid::WithoutBraces));
     updateDocument.addBindValue(document.contentHash);
     if (!updateDocument.exec()) {
         return rollback(databaseError(updateDocument));
@@ -1337,6 +1360,7 @@ bool RagIndexStore::clearAll(QString* error) {
     }
 
     const QStringList statements = {
+        QStringLiteral("DELETE FROM chunk_links"),
         QStringLiteral("DELETE FROM chunk_vectors"),
         QStringLiteral("DELETE FROM document_vector_state"),
         QStringLiteral("DELETE FROM vector_builds"),
@@ -1569,7 +1593,8 @@ QVector<RagEvidence> RagIndexStore::search(const DocumentKey& document,
         evidence.locations = locationsFromJson(query.value(6).toString());
         // SQLite FTS5 returns a negative bm25 value where more negative is
         // more relevant. Convert it to a monotonic score in [0, 1).
-        const double relevance = qMax(0.0, -query.value(7).toDouble());
+        evidence.rawBm25 = query.value(7).toDouble();
+        const double relevance = qMax(0.0, -*evidence.rawBm25);
         evidence.lexicalScore = relevance / (1.0 + relevance);
         evidence.finalScore = evidence.lexicalScore;
         evidence.rank = rank++;
@@ -2585,6 +2610,290 @@ void RagIndexStore::setError(QString* error, const QString& message) {
     if (error) {
         *error = message;
     }
+}
+
+bool RagIndexStore::ensureGraphColumns(QString* error) {
+    QSqlQuery columns(m_database);
+    if (!columns.exec(QStringLiteral("PRAGMA table_info(documents)"))) {
+        setError(error, databaseError(columns));
+        return false;
+    }
+    QSet<QString> names;
+    while (columns.next())
+        names.insert(columns.value(1).toString());
+    columns.finish();
+    for (const QString& name :
+         {QStringLiteral("index_build_id"), QStringLiteral("link_policy")}) {
+        if (names.contains(name))
+            continue;
+        QSqlQuery add(m_database);
+        if (!add.exec(QStringLiteral("ALTER TABLE documents ADD COLUMN %1 "
+                                     "TEXT NOT NULL DEFAULT ''")
+                          .arg(name))) {
+            setError(error, databaseError(add));
+            return false;
+        }
+    }
+    QSqlQuery ids(m_database);
+    if (!ids.exec(QStringLiteral("SELECT document_hash FROM documents "
+                                 "WHERE index_build_id = ''"))) {
+        setError(error, databaseError(ids));
+        return false;
+    }
+    QStringList hashes;
+    while (ids.next())
+        hashes.append(ids.value(0).toString());
+    ids.finish();
+    for (const auto& hash : hashes) {
+        QSqlQuery update(m_database);
+        update.prepare(
+            QStringLiteral("UPDATE documents SET index_build_id = ? "
+                           "WHERE document_hash = ?"));
+        update.addBindValue(QUuid::createUuid().toString(QUuid::WithoutBraces));
+        update.addBindValue(hash);
+        if (!update.exec()) {
+            setError(error, databaseError(update));
+            return false;
+        }
+    }
+    return true;
+}
+
+QStringList RagIndexStore::queryTermsFor(const QString& query) {
+    return makeQueryTerms(query);
+}
+
+QString RagIndexStore::normalizedFtsQuery(const QString& query) {
+    QStringList terms = makeQueryTerms(query);
+    std::sort(terms.begin(), terms.end());
+    QStringList quoted;
+    for (const auto& term : terms)
+        quoted.append(quoteFtsTerm(term));
+    return quoted.join(QStringLiteral(" OR "));
+}
+
+QVector<RagEvidence> RagIndexStore::allEvidence(
+    const DocumentKey& document, QString* error,
+    const RagCancellationToken* cancellation) const {
+    setError(error, {});
+    QVector<RagEvidence> result;
+    if (!isOpen()) {
+        setError(error, QStringLiteral("Index store is not open"));
+        return result;
+    }
+    QSqlQuery query(m_database);
+    query.prepare(
+        QStringLiteral("SELECT chunk_id, document_hash, page_start, "
+                       "page_end, section_path, text, locations_json "
+                       "FROM chunks WHERE document_hash = ? "
+                       "ORDER BY page_start, char_start, chunk_id"));
+    query.addBindValue(document.contentHash);
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return {};
+    }
+    while (query.next()) {
+        if (cancellation && cancellation->isCancelled()) {
+            setError(error, QStringLiteral("Evidence loading cancelled"));
+            return {};
+        }
+        RagEvidence item;
+        item.chunkId = query.value(0).toString();
+        item.documentHash = query.value(1).toString();
+        item.pageStart = query.value(2).toInt();
+        item.pageEnd = query.value(3).toInt();
+        item.sectionPath = query.value(4).toString();
+        item.text = query.value(5).toString();
+        item.locations = locationsFromJson(query.value(6).toString());
+        result.append(std::move(item));
+    }
+    return result;
+}
+
+bool RagIndexStore::graphSnapshot(const DocumentKey& document,
+                                  GraphSnapshot* snapshot,
+                                  const RagCancellationToken& cancellation,
+                                  QString* error) {
+    setError(error, {});
+    if (!snapshot || cancellation.isCancelled()) {
+        setError(error, QStringLiteral("Graph snapshot cancelled or invalid"));
+        return false;
+    }
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    GraphSnapshot pending;
+    pending.documentHash = document.contentHash;
+    QSqlQuery identity(m_database);
+    identity.prepare(
+        QStringLiteral("SELECT chunker_policy, index_build_id, "
+                       "link_policy FROM documents WHERE document_hash = ?"));
+    identity.addBindValue(document.contentHash);
+    if (!identity.exec() || !identity.next()) {
+        setError(error,
+                 identity.lastError().isValid()
+                     ? databaseError(identity)
+                     : QStringLiteral("Graph document no longer exists"));
+        identity.finish();
+        m_database.rollback();
+        return false;
+    }
+    pending.chunkerPolicy = identity.value(0).toString();
+    pending.indexBuildId = identity.value(1).toString();
+    pending.linkPolicy = identity.value(2).toString();
+    identity.finish();
+    QString readError;
+    pending.chunks = allEvidence(document, &readError, &cancellation);
+    if (!readError.isEmpty() || cancellation.isCancelled()) {
+        m_database.rollback();
+        setError(error, readError.isEmpty()
+                            ? QStringLiteral("Graph snapshot cancelled")
+                            : readError);
+        return false;
+    }
+    if (!m_database.commit()) {
+        setError(error, databaseError(m_database));
+        m_database.rollback();
+        return false;
+    }
+    *snapshot = std::move(pending);
+    return true;
+}
+
+bool RagIndexStore::publishGraphLinks(
+    const GraphSnapshot& snapshot, const QVector<DocumentStructureLink>& links,
+    const RagCancellationToken& cancellation, QString* error) {
+    setError(error, {});
+    QMutexLocker lock(&writeMutex());
+    if (cancellation.isCancelled()) {
+        setError(error, QStringLiteral("Graph publication cancelled"));
+        return false;
+    }
+    if (!m_database.transaction()) {
+        setError(error, databaseError(m_database));
+        return false;
+    }
+    auto rollback = [&](const QString& message) {
+        m_database.rollback();
+        setError(error, message);
+        return false;
+    };
+    QSqlQuery identity(m_database);
+    identity.prepare(
+        QStringLiteral("SELECT chunker_policy, index_build_id "
+                       "FROM documents WHERE document_hash = ?"));
+    identity.addBindValue(snapshot.documentHash);
+    if (!identity.exec())
+        return rollback(databaseError(identity));
+    const bool sameIdentity =
+        identity.next() &&
+        identity.value(0).toString() == snapshot.chunkerPolicy &&
+        identity.value(1).toString() == snapshot.indexBuildId &&
+        !snapshot.indexBuildId.isEmpty();
+    identity.finish();
+    if (!sameIdentity)
+        return rollback(QStringLiteral("Graph index identity changed"));
+    QSqlQuery clear(m_database);
+    clear.prepare(
+        QStringLiteral("DELETE FROM chunk_links WHERE document_hash = ?"));
+    clear.addBindValue(snapshot.documentHash);
+    if (!clear.exec())
+        return rollback(databaseError(clear));
+    QSqlQuery insert(m_database);
+    insert.prepare(
+        QStringLiteral("INSERT INTO chunk_links(document_hash, "
+                       "src_chunk_id, dst_chunk_id, link_type, weight) "
+                       "VALUES(?, ?, ?, ?, ?)"));
+    for (const auto& link : links) {
+        if (cancellation.isCancelled())
+            return rollback(QStringLiteral("Graph publication cancelled"));
+        if (!std::isfinite(link.weight) || link.sourceId == link.targetId ||
+            (link.type != QStringLiteral("cross_ref") &&
+             link.type != QStringLiteral("section_sibling")))
+            return rollback(QStringLiteral("Invalid graph edge"));
+        insert.bindValue(0, snapshot.documentHash);
+        insert.bindValue(1, link.sourceId);
+        insert.bindValue(2, link.targetId);
+        insert.bindValue(3, link.type);
+        insert.bindValue(4, link.weight);
+        if (!insert.exec())
+            return rollback(databaseError(insert));
+    }
+    QSqlQuery policy(m_database);
+    policy.prepare(
+        QStringLiteral("UPDATE documents SET link_policy = ? "
+                       "WHERE document_hash = ?"));
+    policy.addBindValue(DocumentStructureGraph::policyId());
+    policy.addBindValue(snapshot.documentHash);
+    if (!policy.exec())
+        return rollback(databaseError(policy));
+    if (cancellation.isCancelled())
+        return rollback(QStringLiteral("Graph publication cancelled"));
+    if (!m_database.commit())
+        return rollback(databaseError(m_database));
+    return true;
+}
+
+bool RagIndexStore::ensureGraphLinks(const DocumentKey& document,
+                                     const RagCancellationToken& cancellation,
+                                     QString* error) {
+    GraphSnapshot snapshot;
+    if (!graphSnapshot(document, &snapshot, cancellation, error))
+        return false;
+    if (snapshot.linkPolicy == DocumentStructureGraph::policyId())
+        return true;
+    const auto links =
+        DocumentStructureGraph::build(snapshot.chunks, cancellation);
+    return publishGraphLinks(snapshot, links, cancellation, error);
+}
+
+QVector<RagEvidence> RagIndexStore::linkedEvidence(const DocumentKey& document,
+                                                   const RagEvidence& anchor,
+                                                   int limit,
+                                                   QString* error) const {
+    setError(error, {});
+    QVector<RagEvidence> result;
+    if (limit <= 0 || anchor.documentHash != document.contentHash)
+        return result;
+    QSqlQuery query(m_database);
+    query.prepare(QStringLiteral(
+        "SELECT c.chunk_id, c.document_hash, c.page_start, c.page_end, "
+        "c.section_path, c.text, c.locations_json FROM chunk_links l "
+        "JOIN chunks c ON c.document_hash = l.document_hash AND c.chunk_id = "
+        "l.dst_chunk_id "
+        "JOIN documents d ON d.document_hash = l.document_hash "
+        "WHERE l.document_hash = ? AND l.src_chunk_id = ? AND d.link_policy = "
+        "? "
+        "GROUP BY c.chunk_id "
+        "ORDER BY MIN(CASE l.link_type WHEN 'cross_ref' THEN 0 ELSE 1 END), "
+        "MAX(l.weight) DESC, c.page_start, c.char_start, c.chunk_id LIMIT ?"));
+    query.addBindValue(document.contentHash);
+    query.addBindValue(anchor.chunkId);
+    query.addBindValue(DocumentStructureGraph::policyId());
+    query.addBindValue(limit);
+    if (!query.exec()) {
+        setError(error, databaseError(query));
+        return {};
+    }
+    QSet<QString> seen;
+    while (query.next()) {
+        const QString id = query.value(0).toString();
+        if (seen.contains(id))
+            continue;
+        seen.insert(id);
+        RagEvidence item;
+        item.chunkId = id;
+        item.documentHash = query.value(1).toString();
+        item.pageStart = query.value(2).toInt();
+        item.pageEnd = query.value(3).toInt();
+        item.sectionPath = query.value(4).toString();
+        item.text = query.value(5).toString();
+        item.locations = locationsFromJson(query.value(6).toString());
+        item.rank = anchor.rank;
+        result.append(std::move(item));
+    }
+    return result;
 }
 
 }  // namespace Rag

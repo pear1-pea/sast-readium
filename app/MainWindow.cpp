@@ -369,6 +369,8 @@ void MainWindow::initConnection() {
                 askWidget, &Rag::AskPdfWidget::setConversationBusy);
         connect(askWidget, &Rag::AskPdfWidget::regenerateTurnRequested,
                 m_ragCoordinator, &Rag::RagDocumentCoordinator::regenerateTurn);
+        connect(askWidget, &Rag::AskPdfWidget::forceAnswerRequested,
+                m_ragCoordinator, &Rag::RagDocumentCoordinator::forceAnswer);
         connect(askWidget, &Rag::AskPdfWidget::stopGenerationRequested,
                 m_ragCoordinator, &Rag::RagDocumentCoordinator::stopActiveTurn);
         connect(

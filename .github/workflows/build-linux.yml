@@ -37,11 +37,15 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake --preset=Release-Unix -DUSE_VCPKG=OFF
+          cmake --preset=Release-Unix -DUSE_VCPKG=OFF -DBUILD_TESTING=ON
 
       - name: Build
         run: |
-          cmake --build --preset=Release-Unix --target app
+          cmake --build --preset=Release-Unix
+
+      - name: Run tests
+        run: |
+          ctest --test-dir build/Release --output-on-failure
 
       - name: Deploy runtime
         run: |

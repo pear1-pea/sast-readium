@@ -18,6 +18,8 @@ class QUrl;
 
 namespace Rag {
 
+struct RagCancellationToken;
+
 /**
  * Asynchronous, cancellable checks against a local Ollama service.
  *
@@ -51,6 +53,8 @@ public:
         QStringList embeddingModels;
         /** Models whose capabilities include `completion`. */
         QStringList chatModels;
+        /** Models whose capabilities explicitly include `vision`. */
+        QStringList visionModels;
         /**
          * Models whose capabilities could not be determined. They are kept in
          * both candidate lists so an older service never hides a usable model.
@@ -71,6 +75,12 @@ public:
     /** Verify that the chat model can produce one token. */
     void testChat(const QString& endpoint, const QString& model,
                   int timeoutMs = 60000);
+
+    /** Worker-only fresh capability check, bounded by the question deadline. */
+    static bool modelSupportsVision(const QString& endpoint,
+                                    const QString& model,
+                                    const RagCancellationToken& cancel,
+                                    QString* error = nullptr);
 
     /** Abort every in-flight probe and drop its callback. */
     void cancelAll();

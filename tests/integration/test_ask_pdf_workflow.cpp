@@ -74,12 +74,17 @@ void TestAskPdfWorkflow::realPdfStreamCancelRegenerateNavigateAndCopy() {
                 const auto body =
                     QJsonDocument::fromJson(received->mid(header + 4, length))
                         .object();
-                const QString user = body.value("messages")
-                                         .toArray()
-                                         .last()
-                                         .toObject()
-                                         .value("content")
-                                         .toString();
+                // Full-document mode sends the evidence as a separate user
+                // message, so search every user message rather than the last.
+                QString user;
+                for (const auto& value : body.value("messages").toArray()) {
+                    const auto message = value.toObject();
+                    if (message.value("role").toString() ==
+                        QStringLiteral("user")) {
+                        user += message.value("content").toString() +
+                                QLatin1Char('\n');
+                    }
+                }
                 const auto match =
                     QRegularExpression(
                         "\\[chunk_id=([^\\]]+)\\]\\n\\[page=2\\]")

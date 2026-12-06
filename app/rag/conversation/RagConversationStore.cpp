@@ -11,6 +11,9 @@
 
 #include <utility>
 
+#include "rag/chat/CitationDiagnostics.h"
+#include "rag/retrieve/RetrievalGating.h"
+
 namespace Rag {
 namespace {
 
@@ -114,7 +117,29 @@ QJsonObject turnToJson(const RagConversationTurn& turn) {
         {QStringLiteral("answerText"), turn.answerText},
         {QStringLiteral("answerMarkdown"), turn.answerMarkdown},
         {QStringLiteral("citations"), citations},
-        {QStringLiteral("evidence"), evidence}};
+        {QStringLiteral("evidence"), evidence},
+        {QStringLiteral("mode"), int(turn.mode)},
+        {QStringLiteral("assessment"),
+         RetrievalGating::assessmentToJson(turn.assessment)},
+        {QStringLiteral("unverifiedAnswer"), turn.unverifiedAnswer},
+        {QStringLiteral("totalCitationMarkers"), turn.totalCitationMarkers},
+        {QStringLiteral("unknownCitationMarkers"), turn.unknownCitationMarkers},
+        {QStringLiteral("retrievalAttempts"), turn.retrievalAttempts},
+        {QStringLiteral("imageFallbackReason"), turn.imageFallbackReason},
+        {QStringLiteral("warningReason"), turn.warningReason},
+        {QStringLiteral("estimatedInputTokens"),
+         turn.estimatedInputTokens
+             ? QJsonValue(double(*turn.estimatedInputTokens))
+             : QJsonValue(QJsonValue::Null)},
+        {QStringLiteral("metrics"),
+         QJsonObject{
+             {QStringLiteral("loadDurationNs"),
+              double(turn.metrics.loadDurationNs)},
+             {QStringLiteral("promptEvalDurationNs"),
+              double(turn.metrics.promptEvalDurationNs)},
+             {QStringLiteral("timeToFirstContentMs"),
+              double(turn.metrics.timeToFirstContentMs)},
+             {QStringLiteral("promptTokens"), turn.metrics.promptTokens}}}};
 }
 
 RagConversationTurn turnFromJson(const QJsonObject& object) {
@@ -143,6 +168,76 @@ RagConversationTurn turnFromJson(const QJsonObject& object) {
             turn.evidence.append(evidenceFromJson(evidence.toObject()));
         }
     }
+    turn.mode = object.value(QStringLiteral("mode")).toInt() ==
+                        int(RetrievalMode::FullDocument)
+                    ? RetrievalMode::FullDocument
+                    : RetrievalMode::HybridSearch;
+    turn.unverifiedAnswer =
+        object.value(QStringLiteral("unverifiedAnswer"))
+            .toBool(!turn.answerText.isEmpty() && turn.citations.isEmpty());
+    turn.totalCitationMarkers =
+        qMax(0, object.value(QStringLiteral("totalCitationMarkers")).toInt());
+    turn.unknownCitationMarkers = qBound(
+        0, object.value(QStringLiteral("unknownCitationMarkers")).toInt(),
+        turn.totalCitationMarkers);
+    const auto assessment =
+        object.value(QStringLiteral("assessment")).toObject();
+    turn.assessment.level = EvidenceConfidence(
+        qBound(0, assessment.value(QStringLiteral("level")).toInt(), 3));
+    turn.assessment.lexicalBand = ChannelBand(
+        qBound(0, assessment.value(QStringLiteral("lexicalBand")).toInt(), 3));
+    turn.assessment.vectorBand = ChannelBand(
+        qBound(0, assessment.value(QStringLiteral("vectorBand")).toInt(), 3));
+    turn.assessment.bucketKey =
+        assessment.value(QStringLiteral("bucketKey")).toString();
+    turn.assessment.reasonCode =
+        assessment.value(QStringLiteral("reasonCode")).toString();
+    // Restored diagnostics never grant permission to bypass this turn's gate.
+    turn.assessment.hardInterceptionAllowed = false;
+    const auto features =
+        assessment.value(QStringLiteral("signals")).toObject();
+    auto optionalNumber =
+        [&features](const QString& key) -> std::optional<double> {
+        const auto value = features.value(key);
+        return value.isDouble() ? std::optional<double>(value.toDouble())
+                                : std::nullopt;
+    };
+    auto& retrieval = turn.assessment.retrievalSignals;
+    retrieval.vectorConfigured =
+        features.value(QStringLiteral("vectorConfigured")).toBool();
+    retrieval.vectorAvailable =
+        features.value(QStringLiteral("vectorAvailable")).toBool();
+    retrieval.lexicalCandidateCount =
+        features.value(QStringLiteral("lexicalCandidateCount")).toInt();
+    retrieval.vectorCandidateCount =
+        features.value(QStringLiteral("vectorCandidateCount")).toInt();
+    retrieval.top1RawBm25 = optionalNumber(QStringLiteral("top1RawBm25"));
+    retrieval.top1LexicalScore =
+        optionalNumber(QStringLiteral("top1LexicalScore"));
+    retrieval.lexicalTermCoverage =
+        optionalNumber(QStringLiteral("lexicalTermCoverage"));
+    retrieval.top1VectorScore =
+        optionalNumber(QStringLiteral("top1VectorScore"));
+    retrieval.vectorTop10Margin =
+        optionalNumber(QStringLiteral("vectorTop10Margin"));
+    turn.retrievalAttempts =
+        object.value(QStringLiteral("retrievalAttempts")).toInt();
+    turn.imageFallbackReason =
+        object.value(QStringLiteral("imageFallbackReason")).toString();
+    turn.warningReason =
+        object.value(QStringLiteral("warningReason")).toString();
+    const auto estimated = object.value(QStringLiteral("estimatedInputTokens"));
+    if (estimated.isDouble())
+        turn.estimatedInputTokens = qint64(estimated.toDouble());
+    const auto metrics = object.value(QStringLiteral("metrics")).toObject();
+    turn.metrics.loadDurationNs =
+        qint64(metrics.value(QStringLiteral("loadDurationNs")).toDouble(-1));
+    turn.metrics.promptEvalDurationNs = qint64(
+        metrics.value(QStringLiteral("promptEvalDurationNs")).toDouble(-1));
+    turn.metrics.timeToFirstContentMs = qint64(
+        metrics.value(QStringLiteral("timeToFirstContentMs")).toDouble(-1));
+    turn.metrics.promptTokens =
+        metrics.value(QStringLiteral("promptTokens")).toInt();
     turn.state = RagTurnState::Ready;
     turn.failure = RagChatFailure::None;
     turn.evidenceComplete = false;
@@ -274,10 +369,14 @@ void JsonConversationStore::write() {
         }
         documents.insert(
             it.key(),
-            QJsonObject{{QStringLiteral("historyEpoch"),
-                         double(it.value().historyEpoch)},
-                        {QStringLiteral("chatModel"), it.value().chatModel},
-                        {QStringLiteral("turns"), turns}});
+            QJsonObject{
+                {QStringLiteral("historyEpoch"),
+                 double(it.value().historyEpoch)},
+                {QStringLiteral("chatModel"), it.value().chatModel},
+                {QStringLiteral("turns"), turns},
+                {QStringLiteral("citationDiagnostics"),
+                 CitationDiagnostics::toJson(
+                     CitationDiagnostics::summarize(it.value().turns))}});
     }
     QJsonArray order;
     for (const QString& key : m_order) {

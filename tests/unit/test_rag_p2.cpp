@@ -4,6 +4,7 @@
 
 #include <cmath>
 
+#include "rag/chat/CitationDiagnostics.h"
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
 #include "rag_test_identity.h"
@@ -79,6 +80,10 @@ private slots:
     void testExpansionJoinsCrossPagePremise();
     void testExpansionTrimsSamePageOverlap();
     void testExpansionRespectsCharacterLimit();
+    void citationDiagnosticsSummarize();
+    void citationDiagnosticsExcludeExplicitRefusals();
+    void citationDiagnosticsAvoidRefusalSubstrings();
+    void citationDiagnosticsRetainUnknownOnlyMarkers();
     void testExpansionFinalMergeRespectsCharacterLimit();
     void pureRrfKeepsNecessarySamePageSteps() {
         QTemporaryDir directory;
@@ -99,20 +104,20 @@ private slots:
         HybridRetriever retriever(database);
         const RetrievalRankingPolicy pure{false, false, false, false};
         const auto allSteps = retriever.retrieve(
-            doc, "alpha", 2, nullptr, {}, &error,
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
             HybridRetriever::RetrievalMode::LexicalOnly, pure);
         QVERIFY2(error.isEmpty(), qPrintable(error));
         QCOMPARE(allSteps.size(), 2);
         QCOMPARE(allSteps[0].pageStart, 0);
         QCOMPARE(allSteps[1].pageStart, 0);
-        const auto production =
-            retriever.retrieve(doc, "alpha", 2, nullptr, {}, &error,
-                               HybridRetriever::RetrievalMode::LexicalOnly);
+        const auto production = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
+            HybridRetriever::RetrievalMode::LexicalOnly);
         QCOMPARE(production.size(), 2);
         QCOMPARE(production[1].pageStart, 1);
-        const auto explicitDefault =
-            retriever.retrieve(doc, "alpha", 2, nullptr, {}, &error,
-                               HybridRetriever::RetrievalMode::LexicalOnly, {});
+        const auto explicitDefault = retriever.retrieve(
+            doc, "alpha", 2, nullptr, {}, &error, nullptr, nullptr, nullptr,
+            HybridRetriever::RetrievalMode::LexicalOnly, {});
         QCOMPARE(explicitDefault[0].chunkId, production[0].chunkId);
         QCOMPARE(explicitDefault[1].chunkId, production[1].chunkId);
     }
@@ -323,6 +328,155 @@ void TestRagP2::testExpansionRespectsCharacterLimit() {
     QVERIFY2(error.isEmpty(), qPrintable(error));
     QCOMPARE(expanded.size(), 1);
     QCOMPARE(expanded.first().text, step);
+}
+
+void TestRagP2::citationDiagnosticsSummarize() {
+    RagConversationTurn cited;
+    cited.state = RagTurnState::Ready;
+    cited.answerText = QStringLiteral("Answer with a source.");
+    cited.totalCitationMarkers = 3;
+    cited.unknownCitationMarkers = 1;
+    cited.citations.append(RagCitation{});
+
+    RagConversationTurn uncited;
+    uncited.state = RagTurnState::Ready;
+    uncited.answerText = QStringLiteral("Answer without a source.");
+
+    RagConversationTurn failed;
+    failed.state = RagTurnState::Failed;
+    failed.answerText = QStringLiteral("partial");
+    failed.totalCitationMarkers = 4;
+    failed.unknownCitationMarkers = 4;
+
+    RagConversationTurn empty;
+    empty.state = RagTurnState::Ready;
+
+    const auto summary =
+        CitationDiagnostics::summarize({cited, uncited, failed, empty});
+    QCOMPARE(summary.answeredTurns, 2);
+    QCOMPARE(summary.citedTurns, 1);
+    QCOMPARE(summary.totalCitationMarkers, 3);
+    QCOMPARE(summary.unknownCitationMarkers, 1);
+    QVERIFY(summary.unknownCitationIdRate.has_value());
+    QCOMPARE(*summary.unknownCitationIdRate, 1.0 / 3.0);
+    QVERIFY(summary.citationAttachmentRate.has_value());
+    QCOMPARE(*summary.citationAttachmentRate, 0.5);
+
+    RagConversationTurn clamped;
+    clamped.state = RagTurnState::Ready;
+    clamped.answerText = QStringLiteral("Answer.");
+    clamped.totalCitationMarkers = 2;
+    clamped.unknownCitationMarkers = 5;
+    const auto clampedSummary = CitationDiagnostics::summarize({clamped});
+    QCOMPARE(clampedSummary.unknownCitationMarkers, 2);
+    QCOMPARE(*clampedSummary.unknownCitationIdRate, 1.0);
+
+    const auto noMarkers = CitationDiagnostics::summarize({uncited});
+    QVERIFY(!noMarkers.unknownCitationIdRate.has_value());
+    const auto json = CitationDiagnostics::toJson(noMarkers);
+    QVERIFY(json.value(QStringLiteral("unknown_citation_id_rate")).isNull());
+    QCOMPARE(json.value(QStringLiteral("citation_attachment_rate")).toDouble(),
+             0.0);
+}
+
+void TestRagP2::citationDiagnosticsExcludeExplicitRefusals() {
+    QVector<RagConversationTurn> refusals;
+    for (const QString& answer :
+         {QStringLiteral(
+              "I cannot answer this question based on the provided document."),
+          QStringLiteral("  SORRY,   I cannot answer this question.  "),
+          QStringLiteral("I can’t answer this question!"),
+          QStringLiteral(
+              "The provided evidence is insufficient to answer this question."),
+          QStringLiteral("抱歉，提供的证据不足以回答这个问题。"),
+          QStringLiteral("文档中没有足够的信息回答这个问题。"),
+          QStringLiteral("我无法根据提供的文档回答这个问题。")}) {
+        RagConversationTurn refusal;
+        refusal.state = RagTurnState::Ready;
+        refusal.answerText = answer;
+        // Removed unknown markers must still contribute even on a refusal.
+        refusal.totalCitationMarkers = 2;
+        refusal.unknownCitationMarkers = 2;
+        refusals.append(refusal);
+    }
+    const auto onlyRefusals = CitationDiagnostics::summarize(refusals);
+    QCOMPARE(onlyRefusals.answeredTurns, 0);
+    QCOMPARE(onlyRefusals.refusedTurns, refusals.size());
+    QCOMPARE(onlyRefusals.citedTurns, 0);
+    QVERIFY(!onlyRefusals.citationAttachmentRate.has_value());
+    QCOMPARE(*onlyRefusals.unknownCitationIdRate, 1.0);
+    const auto refusedJson = CitationDiagnostics::toJson(onlyRefusals);
+    QVERIFY(refusedJson.value("citation_attachment_rate").isNull());
+    QCOMPARE(refusedJson.value("refused_turns").toInt(), refusals.size());
+
+    RagConversationTurn cited;
+    cited.state = RagTurnState::Ready;
+    cited.answerText = QStringLiteral("The deadline is Friday.");
+    cited.citations.append(RagCitation{});
+    cited.totalCitationMarkers = 3;
+    cited.unknownCitationMarkers = 1;
+    auto mixed = refusals;
+    mixed.append(cited);
+    const auto summary = CitationDiagnostics::summarize(mixed);
+    QCOMPARE(summary.answeredTurns, 1);
+    QCOMPARE(summary.citedTurns, 1);
+    QCOMPARE(*summary.citationAttachmentRate, 1.0);
+    QCOMPARE(summary.totalCitationMarkers, 3 + 2 * refusals.size());
+    QCOMPARE(summary.unknownCitationMarkers, 1 + 2 * refusals.size());
+    QCOMPARE(
+        *summary.unknownCitationIdRate,
+        double(summary.unknownCitationMarkers) / summary.totalCitationMarkers);
+}
+
+void TestRagP2::citationDiagnosticsAvoidRefusalSubstrings() {
+    QVector<RagConversationTurn> turns;
+    for (const QString& answer :
+         {QStringLiteral("The phrase 'I cannot answer this question' is an "
+                         "example refusal."),
+          QStringLiteral("I cannot answer this question. However, the deadline "
+                         "is Friday."),
+          QStringLiteral("There is insufficient evidence of contamination; the "
+                         "samples passed."),
+          QStringLiteral("\"I cannot answer this question.\""),
+          QStringLiteral("文档中的‘无法回答’指的是问卷漏答。"),
+          QStringLiteral("提供的证据不足以回答这个问题。但截止日期是周五。"),
+          QStringLiteral("证据不足的原因是采样偏差。"),
+          // Unknown paraphrases stay eligible rather than being guessed.
+          QStringLiteral(
+              "I cannot answer this question without additional context.")}) {
+        RagConversationTurn turn;
+        turn.state = RagTurnState::Ready;
+        turn.answerText = answer;
+        turns.append(turn);
+    }
+    const auto summary = CitationDiagnostics::summarize(turns);
+    QCOMPARE(summary.answeredTurns, turns.size());
+    QCOMPARE(summary.refusedTurns, 0);
+    QCOMPARE(*summary.citationAttachmentRate, 0.0);
+}
+
+void TestRagP2::citationDiagnosticsRetainUnknownOnlyMarkers() {
+    RagConversationTurn markerOnly;
+    markerOnly.state = RagTurnState::Ready;
+    // Citation validation removed every marker, leaving no answer text.
+    markerOnly.totalCitationMarkers = 2;
+    markerOnly.unknownCitationMarkers = 2;
+    RagConversationTurn invalidCounts;
+    invalidCounts.state = RagTurnState::Ready;
+    invalidCounts.totalCitationMarkers = -5;
+    invalidCounts.unknownCitationMarkers = 3;
+    auto summary = CitationDiagnostics::summarize({markerOnly, invalidCounts});
+    QCOMPARE(summary.answeredTurns, 0);
+    QCOMPARE(summary.refusedTurns, 0);
+    QCOMPARE(summary.totalCitationMarkers, 2);
+    QCOMPARE(summary.unknownCitationMarkers, 2);
+    QCOMPARE(*summary.unknownCitationIdRate, 1.0);
+    QVERIFY(!summary.citationAttachmentRate.has_value());
+
+    markerOnly.state = RagTurnState::Cancelled;
+    summary = CitationDiagnostics::summarize({markerOnly});
+    QCOMPARE(summary.totalCitationMarkers, 0);
+    QVERIFY(!summary.unknownCitationIdRate.has_value());
 }
 
 void TestRagP2::testExpansionFinalMergeRespectsCharacterLimit() {

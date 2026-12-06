@@ -43,9 +43,16 @@ HybridRetriever（仅词法）→ ContextAssembler。六类问题覆盖定义、
 
 ```bash
 cmake --build build --config Release --target test_rag_evidence_baseline
+cmake --build build --config Release --target test_rag_gating_eval
 QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-evidence-baseline.json" \
   ./build/tests/unit/test_rag_evidence_baseline
+QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-gating-v3.json" \
+  ./build/tests/unit/test_rag_gating_eval
 ```
+
+报告为 `schema_version: 3`，以 `report_kind` 区分合成基线与门控语料；
+逐题结果包含检索信号、词法/向量分级和门控评估。门控语料报告的字段与指标
+归属见 [Ask PDF v4.1 notes](ask-pdf-v4.1-notes.md)。
 
 报告包含源文本、标注范围、全部 chunk、召回结果、实际组装正文、覆盖率、重复字符、
 索引块数、索引文本量和阶段耗时。输出路径必须为绝对路径；不设置环境变量时只运行测试。
@@ -345,14 +352,20 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-evidence-basel
 
 ## 未完成与限制
 
-- 合成文本绕过 PDF 解析，没有测试表格阅读顺序、OCR、真实 embedding 或模型回答。
-- 未测答案漏项率；真实 token 数已由服务端 `prompt_eval_count` 逐次回传并记录日志，
-  但尚未纳入离线评测报告。
+- 合成语料绕过 PDF 解析，未测试表格阅读顺序、OCR 或生成质量；本轮已使用真实
+  `bge-m3` 完成门控语料的 embedding 与校准/验证。
+- 未测答案漏项率；真实 token 数已逐轮持久化，同时保存估算输入规模，实测超过估算时
+  输出 warning。生成期 token 指标仍不进入离线检索报告。
+- `key_claim_support_rate` 只做人工抽样审核，不计算运行时指标。
+- 新 embedding 请求受保护，旧向量缓存不自动失效；需重建文档索引才能按新策略生成。
 - 旧 identity 的 Complete build 会保留以支持切换回去复用；目前没有“删除指定
   identity 缓存”的 UI，只能清空全部索引或等待后续维护。
-- 邻近扩展与范围合并已在合成基线和单元测试中验证，尚未在真实 PDF 上验证。
+- 邻近扩展与范围合并已通过合成基线、单元测试及 2026-10-28 的生成 PDF 验收；
+  尚未评测自然来源 PDF 上的证据覆盖率与引用精度。
 - 章节信息来自 outline，带目录的真实 PDF 尚未验证；无目录时为空。
 - 本机验证环境为 Qt 6.11.1、Apple Clang 21；尚未验证项目标称 Qt 6.8.2 环境。
+- 本机 Ollama 已用于真实模型验收及本轮门控校准；自然来源 PDF、表格和代码语料上的
+  回答质量、答案漏项率与长上下文 token 估算仍未完成系统评测。
 - 真实 embedding 身份、同 tag digest 更新、endpoint 切换、停服恢复和构建中改
   配置均已用隔离 Ollama/本地延迟代理验证。
 - 构建和查询请求使用完整 digest 固定 manifest；Ollama 版本需支持 digest 引用
@@ -372,3 +385,86 @@ QT_QPA_PLATFORM=offscreen READIUM_RAG_EVAL_REPORT="$PWD/build/rag-evidence-basel
 
 工作区包含本轮开始前及执行期间其他工作产生的改动；以上是当前工作区验证结果，
 不是对所有改动归属的声明。未创建 commit。
+
+## v4.1 补充：门控语料与报告 v3（2026-12-01）
+
+- 新增 `test_rag_gating_eval`，消费 184 题语料（32 篇文档）：原有 20 篇 100 题
+  （每篇 3 可答 + 2 不可答），另加 12 篇独立验证文档 84 题（每语言 6 篇，
+  每篇 3 可答 + 4 不可答）。新增文档为独立主题，不复制或改写校准文档。全语料
+  12 篇校准 / 20 篇验证，每语言 6 篇校准 /
+  10 篇验证；校准 18 正 12 负，验证 30 正 32 负。验证集只在校准规则固定后
+  观察一次，文档 id 在校准与验证之间严格不相交。
+- 语料共 40 页：8 篇两页文档，其中 4 题的金证据跨两页，4 篇在
+  两页重复同一句。测试断言每个 gold span 确实出现在标注页，分页索引覆盖每一页，
+  跨页题和重复文本在 chunk 层真实存在。
+- 相关性标签改为实测金证据命中，不再直接复制 `answerable`。`answerable` 只划分
+  校准正负样本；`relevant` 需要返回证据覆盖全部带页码的 gold span，重复文本只认
+  标注页。高阈值选择使用 `relevant`，低阈值与校准通过条件仍用 `answerable`。
+- 本机 `bge-m3` 已重跑：中英文 × lexical/hybrid 四个桶的校准与验证均通过。
+  每桶验证 30 正 / 32 负，正样本误杀率 0%，无答案拦截率 100%，未评估样本 0；
+  每桶全部 48 个可答题均命中完整金证据。结果只适用于该合成语料。
+  设置 `READIUM_OLLAMA_EMBED_MODEL` 后追加 `hybrid` 分桶。
+- 评测报告升级为 `schema_version: 3`，逐题输出 `signals`、`lexical_band`、
+  `vector_band`、`assessment`，以及 `relevant`、`gold_spans`、`retrieved`；门控
+  语料报告额外输出每桶规则、校准/验证计数、`gating_summary`、`corpus_metadata`
+  （含 sha256 语料指纹和计数）、`label_definition`、`split_definition` 和
+  `qt_version`。可选 `READIUM_OLLAMA_EMBED_DIGEST` 写入
+  `embedding_model_digest`，未设置时为 `null`；`chat_model` 恒为 `null`，本测试
+  不生成回答。字段与指标归属见 [v4.1 notes](ask-pdf-v4.1-notes.md)。
+- 契约样本量达到下限：v4.1 要求每桶验证集至少 30 个正样本和 30 个负样本，
+  新增验证文档后每桶为 30 正 / 32 负。报告输出
+  `contract_compliance.validation_sample_minimum_met = true`、按语言统计的
+  `corpus_metadata.validation_counts`，以及逐桶 `validation_sample_counts`。
+  达到计数下限只说明校准/验证流程有足够样本，不代表人工质量指标已测量。
+- 轮次保存 `estimatedInputTokens`；服务返回的 `prompt_eval_count` 超过估算时输出
+  warning。`CitationDiagnostics` 汇总引用指标，零标记时未知 id 率为 `null`。
+- Linux、macOS、Windows MSYS2 构建工作流显式启用 `BUILD_TESTING`，构建全部目标后
+  执行 `ctest --output-on-failure`。工作流改动未在本机 runner 上执行。
+
+验证记录（2026-12-01）：
+
+- 本机 Apple M1 / 8 GiB RAM / macOS 26.5.2，实际 Qt 6.11.1，Release 全目标构建通过。
+- `ctest --test-dir build --output-on-failure`：33/33 通过，25.36 秒；本地 HTTP
+  服务测试在沙箱外运行，沙箱内禁止端口监听。
+- 本地 `bge-m3` 四桶评测：4 个测试函数通过，17.161 秒。最终报告
+  `build/gating-v3-vector.json` 包含环境、硬件、模型 digest、语料指纹和逐题金证据；
+  报告同时经过生产 `ruleSetFromJson` / `selectBucket` 读取并匹配每个桶。
+- `pre-commit run --all-files` 通过；另对所有未跟踪文件显式执行 hooks，避免
+  `--all-files` 漏检新增文件。52 个修改或新增 C++ 文件通过 pinned clang-format 17.0.6。
+- `ChatRequest` 复用、QtConcurrent 组装守卫（路径/hash/generation/chat serial）、
+  worker 预算与 JSON 序列化、取消及视觉探测回退已纳入回归测试，见
+  [v4.1 notes](ask-pdf-v4.1-notes.md)。
+
+未验证项：Windows/Linux runner；真实 PDF 上的引用附着率 ≥90%、人工关键结论
+支撑率 ≥85%、跨引用覆盖提升 ≥25%。真实 PDF 的答案漏项率与界面响应性能已有
+一次本地实测，见下节。
+
+Qt 6.8.2 验证（2026-12-01）：通过 aqt 安装官方 6.8.2，同一份源码在
+`build/qt682` 中全目标构建通过，`ctest` 34/34 通过（43.46 秒）。该 Qt 版本的
+QtGui 在 macOS 26 上仍声明链接已损坏的系统 `AGL.framework`，本机用一个空实现
+框架满足加载器，未参与任何代码路径。此结果证明源码与 6.8.2 API 兼容，不覆盖
+Windows/Linux runner。
+
+### 真实 PDF 端到端评测（2026-12-01）
+
+`test_rag_real_eval` 用公开论文 arXiv 1706.03762（15 页，sha256
+`bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697`）替代
+私有文档。10 题中 8 题可答、2 题不可答；每题前清空会话，检索 top-3，使用本地
+`qwen2.5:3b` 与 `bge-m3`。本地实测：
+
+| 指标 | 结果 |
+| --- | --- |
+| 可答题金标事实命中 | 8/8，漏项率 0% |
+| 单题延迟（含检索与生成） | 31.9–43.4 秒 |
+| 输入 token（服务端 `prompt_eval_count`） | 2192–4034 |
+| 引用附着率 | 0%（10 轮均未输出引用标记） |
+| 金标页被引用 | 0/8 |
+| 不可答题正确拒答 | 0/2（两题都给出了错误回答） |
+| 界面线程心跳最大间隔 | 索引 20 ms，问答 121 ms |
+| 图扩展金页覆盖（4 条跨引用查询） | 关闭 0.75，开启 0.75 |
+
+结论：检索与上下文组装能把正确证据送到模型，可答题答案全部包含金标事实；但
+生成器不输出引用标记，引用附着率与金标页引用为 0，低于 ≥90% 目标。不可答题
+未被识别，拒答行为未达成。图扩展在该查询集上没有带来覆盖提升（0%，目标
+≥25%）。`key_claim_support_rate` 仍需人工抽样，未在本轮运行。界面线程在问答
+收尾阶段出现 121 ms 停顿，未达到"零阻塞"的严格解释，但未观察到秒级卡顿。

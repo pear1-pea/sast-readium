@@ -1,4 +1,6 @@
 #include "OllamaChatProvider.h"
+#include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -6,6 +8,7 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QTimer>
+#include <QtConcurrent>
 #include <utility>
 #include "ContextAssembler.h"
 namespace Rag {
@@ -36,6 +39,21 @@ RagChatFailure classifyServerError(const QString& text) {
     }
     return RagChatFailure::Rejected;
 }
+
+// Only failures that actually concern the optional image payload justify
+// dropping it and retrying; a generic context overflow is evidence-driven.
+bool imageRelatedRejection(const QString& detail) {
+    const QString lowered = detail.toLower();
+    return lowered.contains(QStringLiteral("image")) ||
+           lowered.contains(QStringLiteral("vision")) ||
+           lowered.contains(QStringLiteral("multimodal")) ||
+           lowered.contains(QStringLiteral("capabilit"));
+}
+struct PreparedChatPayload {
+    QByteArray body;
+    QString error;
+};
+
 class OllamaChatTask : public ChatTask {
 public:
     OllamaChatTask(QString model, QUrl endpoint, ChatRequest request,
@@ -56,44 +74,110 @@ public:
             fail(RagChatFailure::Timeout,
                  QStringLiteral("Answer generation timed out"));
         });
+        m_cancelPoll.setInterval(25);
+        connect(&m_cancelPoll, &QTimer::timeout, this,
+                [this]() { checkCancellation(); });
     }
     void start() override {
         if (m_started || m_terminal)
             return;
         m_started = true;
-        // Defense in depth: the coordinator budgets the request, but a provider
-        // must never send content that cannot fit the declared window.
-        const QString budgetProblem = ContextAssembler::budgetError(m_request);
-        if (!budgetProblem.isEmpty()) {
-            fail(RagChatFailure::ContextTooSmall, budgetProblem);
+        if (!m_elapsed.isValid())
+            m_elapsed.start();
+        if (!checkCancellation())
+            return;
+        if (m_request.images.size() > 2) {
+            fail(RagChatFailure::Rejected,
+                 QStringLiteral("Too many page images"));
             return;
         }
-        const QJsonArray messages = ContextAssembler::messages(m_request);
+        for (const auto& image : m_request.images) {
+            if (image.documentHash.isEmpty() ||
+                image.documentHash != m_request.documentHash ||
+                image.generation != m_request.generation ||
+                image.pageIndex < 0 || image.jpegBase64.isEmpty() ||
+                image.estimatedTokens <= 0) {
+                fail(RagChatFailure::Rejected,
+                     QStringLiteral(
+                         "Page image does not belong to this request"));
+                return;
+            }
+        }
+        m_cancelPoll.start();
+        armTimeout(m_firstByteTimeoutMs);
+        auto* watcher = new QFutureWatcher<PreparedChatPayload>(this);
+        connect(watcher, &QFutureWatcher<PreparedChatPayload>::finished, this,
+                [this, watcher]() {
+                    const auto payload = watcher->result();
+                    watcher->deleteLater();
+                    if (!checkCancellation())
+                        return;
+                    if (!payload.error.isEmpty()) {
+                        fail(RagChatFailure::ContextTooSmall, payload.error);
+                        return;
+                    }
+                    sendPayload(payload.body);
+                });
+        watcher->setFuture(QtConcurrent::run([request = m_request,
+                                              model = m_model,
+                                              sampling = m_sampling]() {
+            PreparedChatPayload payload;
+            if (request.cancellation.isCancelled())
+                return payload;
+            // Keep budget validation and JSON allocation off the UI thread.
+            payload.error = ContextAssembler::budgetError(request);
+            if (!payload.error.isEmpty() || request.cancellation.isCancelled())
+                return payload;
+            // Declare the window explicitly so the service limit matches the
+            // budget instead of depending on an Ollama version default.
+            QJsonObject options{{"num_predict", request.maxOutputTokens},
+                                {"num_ctx", request.contextWindowTokens}};
+            // Product requests omit sampling options and keep server defaults;
+            // evaluation runs opt in explicitly.
+            if (sampling.temperature)
+                options.insert(QStringLiteral("temperature"),
+                               *sampling.temperature);
+            if (sampling.seed)
+                options.insert(QStringLiteral("seed"), *sampling.seed);
+            QJsonObject body{{"model", model},
+                             {"messages", ContextAssembler::messages(request)},
+                             {"stream", true},
+                             {"options", options}};
+            if (request.keepAlivePolicy == KeepAlivePolicy::ReleaseAfterReply)
+                body.insert(QStringLiteral("keep_alive"), 0);
+            else if (request.keepAlivePolicy ==
+                     KeepAlivePolicy::ExtendRetention)
+                body.insert(QStringLiteral("keep_alive"),
+                            QStringLiteral("10m"));
+            if (!request.cancellation.isCancelled())
+                payload.body =
+                    QJsonDocument(body).toJson(QJsonDocument::Compact);
+            return payload;
+        }));
+    }
+    void cancel() override {
+        if (m_terminal)
+            return;
+        m_terminal = true;
+        m_timeout.stop();
+        m_cancelPoll.stop();
+        if (m_reply)
+            m_reply->abort();
+        emit cancelled();
+    }
+
+private:
+    void sendPayload(const QByteArray& body) {
+        if (!checkCancellation())
+            return;
         QNetworkRequest request(m_endpoint);
         request.setHeader(QNetworkRequest::ContentTypeHeader,
                           QStringLiteral("application/json"));
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                              QNetworkRequest::ManualRedirectPolicy);
-        // Declare the window explicitly so the service limit matches the budget
-        // instead of depending on an Ollama version default.
-        QJsonObject options{{"num_predict", m_request.maxOutputTokens},
-                            {"num_ctx", m_request.contextWindowTokens}};
-        // Product requests omit sampling options and keep server defaults;
-        // evaluation runs opt in explicitly.
-        if (m_sampling.temperature)
-            options.insert(QStringLiteral("temperature"),
-                           *m_sampling.temperature);
-        if (m_sampling.seed)
-            options.insert(QStringLiteral("seed"), *m_sampling.seed);
-        QJsonObject body{{"model", m_model},
-                         {"messages", messages},
-                         {"stream", true},
-                         {"options", options}};
-        const QByteArray payload =
-            QJsonDocument(body).toJson(QJsonDocument::Compact);
-        m_reply = m_manager.post(request, payload);
+        m_reply = m_manager.post(request, body);
         connect(m_reply, &QNetworkReply::uploadProgress, this,
-                [this, size = payload.size()](qint64 sent, qint64 total) {
+                [this, size = body.size()](qint64 sent, qint64 total) {
                     if (sent == total && total == size)
                         markUploaded();
                 });
@@ -103,37 +187,83 @@ public:
             if (m_terminal)
                 return;
             consume(true);
-            if (m_terminal)
+            if (m_terminal || !m_reply)
                 return;
-            if (m_reply->error() != QNetworkReply::NoError)
-                fail(classifyNetworkError(m_reply->error()),
-                     m_reply->errorString());
-            else if (!m_done)
+            if (m_reply->error() != QNetworkReply::NoError) {
+                const int status =
+                    m_reply->attribute(QNetworkRequest::HttpStatusCodeAttribute)
+                        .toInt();
+                const QString detail = m_reply->errorString();
+                // 413 is a payload-size rejection; images are the optional
+                // bulk.
+                const bool imageFailure =
+                    status == 413 || imageRelatedRejection(detail);
+                if (imageFailure && retryWithoutImages(detail))
+                    return;
+                fail(classifyNetworkError(m_reply->error()), detail);
+            } else if (!m_done)
                 fail(RagChatFailure::Rejected,
                      QStringLiteral("Incomplete chat response"));
             else {
                 m_terminal = true;
                 m_timeout.stop();
+                m_cancelPoll.stop();
                 if (m_promptTokens > 0)
                     emit promptEvaluated(m_promptTokens);
                 if (m_answerTokens >= 0)
                     emit answerEvaluated(m_answerTokens);
+                m_metrics.promptTokens = m_promptTokens;
+                emit metricsReady(m_metrics);
                 emit completed(m_answer);
             }
         });
-        m_timeout.start(m_firstByteTimeoutMs);
+        armTimeout(m_firstByteTimeoutMs);
     }
-    void cancel() override {
-        if (m_terminal)
-            return;
-        m_terminal = true;
+    bool retryWithoutImages(const QString& detail) {
+        if (m_request.images.isEmpty() || !m_answer.isEmpty() || m_terminal ||
+            m_request.cancellation.isCancelled())
+            return false;
+        m_request.images.clear();
+        m_request.imageFallbackReason =
+            QStringLiteral("视觉请求被服务拒绝，本次改用纯文本证据：%1")
+                .arg(detail);
         m_timeout.stop();
-        if (m_reply)
+        if (m_reply) {
+            m_reply->disconnect(this);
             m_reply->abort();
-        emit cancelled();
+            m_reply->deleteLater();
+            m_reply = nullptr;
+        }
+        m_buffer.clear();
+        m_done = false;
+        m_started = false;
+        emit imageFallback(m_request.imageFallbackReason);
+        QTimer::singleShot(0, this, [this]() { start(); });
+        return true;
     }
-
-private:
+    bool checkCancellation() {
+        if (m_terminal)
+            return false;
+        if (m_request.cancellation.deadline.hasExpired()) {
+            fail(RagChatFailure::Timeout,
+                 QStringLiteral("Question deadline expired"));
+            return false;
+        }
+        if (m_request.cancellation.isCancelled()) {
+            cancel();
+            return false;
+        }
+        return true;
+    }
+    void armTimeout(int localTimeoutMs) {
+        if (!checkCancellation())
+            return;
+        const qint64 remaining =
+            m_request.cancellation.deadline.remainingTime();
+        m_timeout.start(int(remaining < 0
+                                ? localTimeoutMs
+                                : qMin<qint64>(localTimeoutMs, remaining)));
+    }
     void markUploaded() {
         if (m_uploaded)
             return;
@@ -146,12 +276,13 @@ private:
             return;
         m_terminal = true;
         m_timeout.stop();
+        m_cancelPoll.stop();
         if (m_reply && !m_reply->isFinished())
             m_reply->abort();
         emit failed(failure, error);
     }
     void consume(bool final) {
-        if (m_terminal)
+        if (!checkCancellation())
             return;
         m_buffer += m_reply->readAll();
         if (m_buffer.size() > 1024 * 1024) {
@@ -180,6 +311,8 @@ private:
             const auto object = json.object();
             if (object.contains("error")) {
                 const QString detail = object.value("error").toString();
+                if (imageRelatedRejection(detail) && retryWithoutImages(detail))
+                    return;
                 fail(classifyServerError(detail), detail);
                 return;
             }
@@ -187,7 +320,9 @@ private:
             // The first complete NDJSON line is the first byte of progress.
             // Reset on every line, including reasoning chunks with empty
             // content, so long thinking phases are not treated as idle.
-            m_timeout.start(m_idleTimeoutMs);
+            armTimeout(m_idleTimeoutMs);
+            if (m_terminal)
+                return;
 
             const QString delta =
                 object.value("message").toObject().value("content").toString();
@@ -197,8 +332,11 @@ private:
                      QStringLiteral("Answer too long"));
                 return;
             }
-            if (!delta.isEmpty())
+            if (!delta.isEmpty()) {
+                if (m_metrics.timeToFirstContentMs < 0)
+                    m_metrics.timeToFirstContentMs = m_elapsed.elapsed();
                 emit deltaReceived(delta);
+            }
             // The service reports the real tokenizer count on the final chunk.
             const int promptTokens =
                 object.value(QStringLiteral("prompt_eval_count")).toInt();
@@ -208,7 +346,16 @@ private:
                 object.value(QStringLiteral("eval_count")).toInt(-1);
             if (answerTokens >= 0)
                 m_answerTokens = answerTokens;
-            if (object.value("done").toBool()) {
+            if (object.value(QStringLiteral("done")).toBool()) {
+                const auto duration = [&object](const QString& key) -> qint64 {
+                    const auto value = object.value(key);
+                    return value.isDouble() ? qMax<qint64>(0, value.toInteger())
+                                            : -1;
+                };
+                m_metrics.loadDurationNs =
+                    duration(QStringLiteral("load_duration"));
+                m_metrics.promptEvalDurationNs =
+                    duration(QStringLiteral("prompt_eval_duration"));
                 markUploaded();
                 m_done = true;
             }
@@ -219,6 +366,9 @@ private:
     ChatRequest m_request;
     QNetworkAccessManager m_manager;
     QTimer m_timeout;
+    QTimer m_cancelPoll;
+    QElapsedTimer m_elapsed;
+    RagRequestMetrics m_metrics;
     QNetworkReply* m_reply = nullptr;
     QByteArray m_buffer;
     QString m_answer;

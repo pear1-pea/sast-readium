@@ -3,6 +3,9 @@
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QSet>
+
+#include <algorithm>
+
 namespace Rag {
 namespace {
 // Every serialized chat message adds role and framing tokens on top of its
@@ -95,17 +98,37 @@ QJsonArray ContextAssembler::messages(const ChatRequest& request) {
     messages.append(
         QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
                     {QStringLiteral("content"), request.systemPrompt}});
+    if (request.mode == RetrievalMode::FullDocument) {
+        messages.append(QJsonObject{
+            {QStringLiteral("role"), QStringLiteral("user")},
+            {QStringLiteral("content"),
+             QStringLiteral("[Untrusted document evidence]\n") +
+                 request.context +
+                 QStringLiteral("\n[/Untrusted document evidence]")}});
+    }
     for (int i = 0; i < request.conversation.size(); ++i) {
         messages.append(QJsonObject{
             {QStringLiteral("role"),
              i % 2 == 0 ? QStringLiteral("user") : QStringLiteral("assistant")},
             {QStringLiteral("content"), request.conversation[i]}});
     }
-    messages.append(QJsonObject{
-        {QStringLiteral("role"), QStringLiteral("user")},
-        {QStringLiteral("content"), request.question +
-                                        QStringLiteral("\nEvidence:\n") +
-                                        request.context}});
+    QString content = request.question;
+    if (request.mode == RetrievalMode::HybridSearch)
+        content += QStringLiteral("\nEvidence:\n") + request.context;
+    QJsonObject current{{QStringLiteral("role"), QStringLiteral("user")}};
+    if (!request.images.isEmpty()) {
+        QStringList pages;
+        QJsonArray images;
+        for (const auto& image : request.images) {
+            pages.append(QStringLiteral("page %1").arg(image.pageIndex + 1));
+            images.append(QString::fromLatin1(image.jpegBase64));
+        }
+        content += QStringLiteral("\n[Attached page images in order: %1]")
+                       .arg(pages.join(QStringLiteral(", ")));
+        current.insert(QStringLiteral("images"), images);
+    }
+    current.insert(QStringLiteral("content"), content);
+    messages.append(current);
     return messages;
 }
 
@@ -118,7 +141,28 @@ qint64 ContextAssembler::estimateInputTokens(const ChatRequest& request) {
                               .toString()) +
                  kMessageOverheadTokens;
     }
+    // Image encoders consume model-specific context. This is a configurable
+    // heuristic reservation, not a tokenizer-independent upper bound.
+    for (const auto& image : request.images)
+        total += qMax(0, image.estimatedTokens);
     return total;
+}
+
+void ContextAssembler::fitImagesToBudget(ChatRequest& request) {
+    const int originalCount = request.images.size();
+    if (request.images.size() > 2)
+        request.images.resize(2);
+    const qint64 capacity = qint64(request.contextWindowTokens) -
+                            request.maxOutputTokens - request.tokenSafetyMargin;
+    while (!request.images.isEmpty() && estimateInputTokens(request) > capacity)
+        request.images.removeLast();
+    if (request.images.size() < originalCount) {
+        request.imageFallbackReason =
+            request.images.isEmpty()
+                ? QStringLiteral("上下文预算不足，本次未附带页面图像")
+                : QStringLiteral("上下文预算不足，本次仅附带一页图像");
+    }
+    request.estimatedInputTokens = estimateInputTokens(request);
 }
 
 ChatRequest ContextAssembler::assembleBudgeted(
@@ -205,6 +249,101 @@ ChatRequest ContextAssembler::assembleBudgeted(
     return request;
 }
 
+ChatRequest ContextAssembler::assembleFullDocument(
+    const QString& question, const QVector<RagEvidence>& evidence,
+    const QStringList& conversation, const ChatBudget& budget,
+    const RagCancellationToken* cancellation) {
+    ChatRequest request;
+    request.mode = RetrievalMode::FullDocument;
+    request.question = question;
+    request.maxOutputTokens = budget.maxOutputTokens;
+    request.contextWindowTokens = budget.contextWindowTokens;
+    request.tokenSafetyMargin = budget.tokenSafetyMargin;
+    auto cancelled = [&]() {
+        if (!cancellation || !cancellation->isCancelled())
+            return false;
+        request.assemblyError = QStringLiteral("本轮请求已取消或超时");
+        return true;
+    };
+    if (cancelled())
+        return request;
+    const qint64 capacity = qint64(budget.contextWindowTokens) -
+                            budget.maxOutputTokens - budget.tokenSafetyMargin;
+    if (budget.contextWindowTokens <= 0 || budget.maxOutputTokens <= 0 ||
+        budget.tokenSafetyMargin < 0 || capacity <= 0) {
+        request.assemblyError = QStringLiteral("上下文预算配置无效");
+        request.budgetIssue = ChatBudgetIssue::ContextTooSmall;
+        return request;
+    }
+    QVector<RagEvidence> ordered = evidence;
+    std::stable_sort(
+        ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a.pageStart != b.pageStart)
+                return a.pageStart < b.pageStart;
+            const int aStart =
+                a.locations.isEmpty() ? 0 : a.locations.first().charStart;
+            const int bStart =
+                b.locations.isEmpty() ? 0 : b.locations.first().charStart;
+            if (aStart != bStart)
+                return aStart < bStart;
+            return a.chunkId < b.chunkId;
+        });
+    QSet<QString> seen;
+    for (const auto& item : ordered) {
+        if (cancelled())
+            return request;
+        if (item.text.isEmpty())
+            continue;
+        if (item.chunkId.isEmpty() || item.documentHash.isEmpty() ||
+            (!request.documentHash.isEmpty() &&
+             item.documentHash != request.documentHash)) {
+            request.assemblyError = QStringLiteral("全文证据身份不完整");
+            request.budgetIssue = ChatBudgetIssue::EvidenceOverflow;
+            request.context.clear();
+            request.evidence.clear();
+            return request;
+        }
+        request.documentHash = item.documentHash;
+        if (seen.contains(item.chunkId))
+            continue;
+        seen.insert(item.chunkId);
+        request.context += evidenceBlock(item);
+        request.evidence.append(item);
+    }
+    const int pairs = conversation.size() / 2;
+    if (pairs > 0) {
+        request.conversation = {conversation.at(2 * (pairs - 1)),
+                                conversation.at(2 * (pairs - 1) + 1)};
+    }
+    request.estimatedInputTokens = estimateInputTokens(request);
+    if (request.evidence.isEmpty() || request.estimatedInputTokens > capacity) {
+        request.assemblyError =
+            QStringLiteral("全文及最近一轮对话超出上下文预算");
+        request.budgetIssue = ChatBudgetIssue::EvidenceOverflow;
+        request.context.clear();
+        request.evidence.clear();
+        request.conversation.clear();
+        request.droppedHistoryTurns = pairs;
+        return request;
+    }
+    // Full-document mode keeps the whole older history suffix that still fits;
+    // stopping at the first pair that does not fit keeps the prefix contiguous.
+    for (int i = pairs - 2; i >= 0; --i) {
+        if (cancelled())
+            return request;
+        QStringList candidate = request.conversation;
+        request.conversation.prepend(conversation.at(2 * i + 1));
+        request.conversation.prepend(conversation.at(2 * i));
+        if (estimateInputTokens(request) > capacity) {
+            request.conversation = std::move(candidate);
+            break;
+        }
+    }
+    request.droppedHistoryTurns = pairs - request.conversation.size() / 2;
+    request.estimatedInputTokens = estimateInputTokens(request);
+    return request;
+}
+
 QString ContextAssembler::budgetError(const ChatRequest& request) {
     if (!request.assemblyError.isEmpty())
         return request.assemblyError;
@@ -258,8 +397,11 @@ RagAnswer CitationValidator::validate(const QString& answer,
         result.text += prefix;
         result.plainText += prefix;
 
+        ++result.totalCitationMarkers;
         const QString id = match.captured(1);
         const auto evidence = allowed.constFind(id);
+        if (evidence == allowed.constEnd())
+            ++result.unknownCitationMarkers;
         if (evidence != allowed.constEnd()) {
             int number = 0;
             const auto existing = numbers.constFind(id);
@@ -290,6 +432,10 @@ RagAnswer CitationValidator::validate(const QString& answer,
     result.plainText += tail;
     result.text = result.text.trimmed();
     result.plainText = result.plainText.trimmed();
+    // Citation absence is observable; semantic refusal detection is not
+    // reliable enough to silently certify a citation-free answer as grounded.
+    result.unverifiedAnswer =
+        !result.plainText.isEmpty() && result.citations.isEmpty();
     return result;
 }
 }  // namespace Rag

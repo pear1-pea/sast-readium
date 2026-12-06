@@ -24,6 +24,7 @@ public:
 signals:
     void copyRequested(const QString& text);
     void regenerateRequested(const QString& turnId);
+    void forceAnswerRequested(const QString& turnId, quint64 generation);
     void stopRequested();
     void citationActivated(const QString& chunkId);
     void settingsRequested();

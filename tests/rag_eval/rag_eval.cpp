@@ -1359,14 +1359,16 @@ int main(int argc, char** argv) {
                         HybridRetriever retriever(dbPath);
                         rawEvidence = retriever.retrieve(
                             store, document, question.question, options.topK,
-                            provider.get(), cancel, &retrievalError,
+                            provider.get(), cancel, &retrievalError, nullptr,
+                            nullptr, nullptr,
                             HybridRetriever::RetrievalMode::VectorOnly,
                             rankingPolicy);
                     } else {
                         HybridRetriever retriever(dbPath);
                         rawEvidence = retriever.retrieve(
                             store, document, question.question, options.topK,
-                            provider.get(), cancel, &retrievalError,
+                            provider.get(), cancel, &retrievalError, nullptr,
+                            nullptr, nullptr,
                             HybridRetriever::RetrievalMode::Hybrid,
                             rankingPolicy);
                     }

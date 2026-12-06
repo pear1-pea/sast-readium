@@ -280,6 +280,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/rag_eval/rag_eval.cpp)
         ../app/rag/embedding/OllamaEmbeddingProvider.cpp
         ../app/rag/extract/PdfChunker.cpp
         ../app/rag/extract/PdfTextExtractor.cpp
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp
         ../app/rag/retrieve/EvidenceExpander.cpp
         ../app/rag/retrieve/HybridRetriever.cpp
@@ -312,6 +313,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p0.cpp)
     target_sources(test_rag_p0 PRIVATE
         ../app/rag/extract/PdfTextExtractor.cpp
         ../app/rag/extract/PdfChunker.cpp
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp)
     target_link_libraries(test_rag_p0 PRIVATE Qt6::Sql)
 endif()
@@ -326,6 +328,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/rag_build_crash_helper.cpp)
     target_compile_definitions(rag_build_crash_helper PRIVATE
         ${COMMON_DEFINITIONS})
     target_sources(rag_build_crash_helper PRIVATE
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp)
     set_target_properties(rag_build_crash_helper PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests/unit)
@@ -336,6 +339,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p1.cpp)
         unit/test_rag_p1.cpp)
     target_sources(test_rag_p1 PRIVATE
         ../app/rag/extract/PdfChunker.cpp
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp
         ../app/rag/retrieve/LexicalRetriever.cpp)
     target_link_libraries(test_rag_p1 PRIVATE Qt6::Concurrent Qt6::Sql)
@@ -344,6 +348,8 @@ endif()
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_p2.cpp)
     create_unit_test(test_rag_p2 unit/test_rag_p2.cpp)
     target_sources(test_rag_p2 PRIVATE
+        ../app/rag/chat/CitationDiagnostics.cpp
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp
         ../app/rag/retrieve/EvidenceExpander.cpp
         ../app/rag/retrieve/HybridRetriever.cpp)
@@ -368,12 +374,13 @@ target_sources(test_rag_p3 PRIVATE
     ../app/rag/ui/AskPdfTurnCard.h
     ../app/rag/ui/AskPdfWidget.cpp
     ../app/rag/ui/AskPdfWidget.h)
-target_link_libraries(test_rag_p3 PRIVATE Qt6::Network)
+target_link_libraries(test_rag_p3 PRIVATE Qt6::Network Qt6::Concurrent)
 
 create_unit_test(test_rag_evidence_baseline unit/test_rag_evidence_baseline.cpp)
 target_sources(test_rag_evidence_baseline PRIVATE
     ../app/rag/extract/PdfChunker.cpp
-    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp
+        ../app/rag/index/RagIndexStore.cpp
     ../app/rag/retrieve/EvidenceExpander.cpp
     ../app/rag/retrieve/HybridRetriever.cpp
     ../app/rag/chat/ContextAssembler.cpp)
@@ -440,13 +447,16 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_coordinator.cpp)
         ../app/rag/domain/RagConversation.cpp
         ../app/rag/extract/PdfTextExtractor.cpp
         ../app/rag/extract/PdfChunker.cpp
+        ../app/rag/index/DocumentStructureGraph.cpp
         ../app/rag/index/RagIndexStore.cpp
         ../app/rag/retrieve/EvidenceExpander.cpp
         ../app/rag/retrieve/LexicalRetriever.cpp
         ../app/rag/retrieve/HybridRetriever.cpp
         ../app/rag/embedding/EmbeddingIdentityResolver.cpp
         ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+        ../app/rag/probe/OllamaProbe.cpp
         ../app/rag/chat/ChatProvider.h
+        ../app/rag/chat/CitationDiagnostics.cpp
         ../app/rag/chat/ContextAssembler.cpp
         ../app/rag/chat/OllamaChatProvider.cpp
         ../app/utils/Logger.cpp)
@@ -454,6 +464,85 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_rag_coordinator.cpp)
         Qt6::Concurrent Qt6::Network Qt6::Sql spdlog::spdlog)
     set_tests_properties(test_rag_coordinator PROPERTIES TIMEOUT 90)
 endif()
+
+create_unit_test(test_rag_graph_links unit/test_rag_graph_links.cpp)
+target_sources(test_rag_graph_links PRIVATE
+    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp
+    ../app/rag/retrieve/EvidenceExpander.cpp)
+target_link_libraries(test_rag_graph_links PRIVATE Qt6::Sql Qt6::Concurrent)
+
+create_unit_test(test_rag_gating unit/test_rag_gating.cpp)
+target_sources(test_rag_gating PRIVATE
+    ../app/rag/retrieve/RetrievalGating.cpp
+    ../app/rag/retrieve/QueryRewrite.cpp
+    ../app/rag/retrieve/HybridRetriever.cpp
+    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp)
+target_link_libraries(test_rag_gating PRIVATE Qt6::Sql Qt6::Network)
+
+create_unit_test(test_rag_gating_eval unit/test_rag_gating_eval.cpp)
+target_sources(test_rag_gating_eval PRIVATE
+    ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+    ../app/rag/extract/PdfChunker.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp
+    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/retrieve/HybridRetriever.cpp
+    ../app/rag/retrieve/RetrievalGating.cpp)
+target_link_libraries(test_rag_gating_eval PRIVATE Qt6::Sql Qt6::Network)
+set_tests_properties(test_rag_gating_eval PROPERTIES TIMEOUT 120)
+
+create_unit_test(test_rag_chat_contracts unit/test_rag_chat_contracts.cpp)
+target_sources(test_rag_chat_contracts PRIVATE
+    ../app/rag/chat/ChatProvider.h
+    ../app/rag/chat/ContextAssembler.cpp
+    ../app/rag/chat/OllamaChatProvider.cpp
+    ../app/rag/chat/PageImageRenderer.cpp
+    ../app/rag/embedding/OllamaEmbeddingProvider.cpp)
+target_link_libraries(test_rag_chat_contracts PRIVATE Qt6::Network Qt6::Concurrent)
+
+# Real-PDF evaluation. The test skips unless READIUM_RAG_REAL_PDF names a
+# document, so the default ctest run does not need Ollama or a corpus.
+create_unit_test(test_rag_real_eval unit/test_rag_real_eval.cpp)
+target_sources(test_rag_real_eval PRIVATE
+    ../app/model/DocumentModel.cpp
+    ../app/model/AsyncDocumentLoader.cpp
+    ../app/rag/config/RagSettings.cpp
+    ../app/rag/controller/RagConversationModel.cpp
+    ../app/rag/controller/RagDocumentCoordinator.cpp
+    ../app/rag/conversation/RagConversationStore.cpp
+    ../app/rag/domain/RagConversation.cpp
+    ../app/rag/extract/PdfTextExtractor.cpp
+    ../app/rag/extract/PdfChunker.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp
+    ../app/rag/index/RagIndexStore.cpp
+    ../app/rag/retrieve/EvidenceExpander.cpp
+    ../app/rag/retrieve/LexicalRetriever.cpp
+    ../app/rag/retrieve/HybridRetriever.cpp
+    ../app/rag/retrieve/QueryRewrite.cpp
+    ../app/rag/retrieve/RetrievalGating.cpp
+    ../app/rag/embedding/EmbeddingIdentityResolver.cpp
+    ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+    ../app/rag/probe/OllamaProbe.cpp
+    ../app/rag/chat/ChatProvider.h
+    ../app/rag/chat/CitationDiagnostics.cpp
+    ../app/rag/chat/ContextAssembler.cpp
+    ../app/rag/chat/OllamaChatProvider.cpp
+    ../app/rag/chat/PageImageRenderer.cpp
+    ../app/utils/Logger.cpp)
+target_link_libraries(test_rag_real_eval PRIVATE
+    Qt6::Concurrent Qt6::Network Qt6::Sql spdlog::spdlog)
+set_tests_properties(test_rag_real_eval PROPERTIES
+    TIMEOUT 1800
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QTEST_FUNCTION_TIMEOUT=1500000")
+
+foreach(rag_target test_rag_coordinator test_rag_evidence_baseline)
+    target_sources(${rag_target} PRIVATE
+        ../app/rag/retrieve/RetrievalGating.cpp
+        ../app/rag/retrieve/QueryRewrite.cpp)
+    target_link_libraries(${rag_target} PRIVATE Qt6::Network)
+endforeach()
+target_sources(test_rag_coordinator PRIVATE ../app/rag/chat/PageImageRenderer.cpp)
 
 # ===== Integration Tests =====
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/integration/test_pdf_viewer.cpp)
@@ -471,15 +560,21 @@ target_sources(test_ask_pdf_workflow PRIVATE
     ../app/rag/domain/RagConversation.cpp
     ../app/rag/extract/PdfTextExtractor.cpp
     ../app/rag/extract/PdfChunker.cpp
+    ../app/rag/index/DocumentStructureGraph.cpp
     ../app/rag/index/RagIndexStore.cpp
     ../app/rag/retrieve/EvidenceExpander.cpp
     ../app/rag/retrieve/LexicalRetriever.cpp
     ../app/rag/retrieve/HybridRetriever.cpp
+    ../app/rag/retrieve/QueryRewrite.cpp
+    ../app/rag/retrieve/RetrievalGating.cpp
     ../app/rag/embedding/EmbeddingIdentityResolver.cpp
     ../app/rag/embedding/OllamaEmbeddingProvider.cpp
+    ../app/rag/probe/OllamaProbe.cpp
     ../app/rag/chat/ChatProvider.h
+    ../app/rag/chat/CitationDiagnostics.cpp
     ../app/rag/chat/ContextAssembler.cpp
     ../app/rag/chat/OllamaChatProvider.cpp
+    ../app/rag/chat/PageImageRenderer.cpp
     ../app/rag/ui/AskPdfConversationView.cpp
     ../app/rag/ui/AskPdfProgress.cpp
     ../app/rag/ui/AskPdfState.cpp

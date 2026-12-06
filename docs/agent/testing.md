@@ -21,6 +21,22 @@ Run a single test binary directly while iterating, for example:
 ./build/tests/unit/test_pdf_continuous_blueprint
 ```
 
+`test_rag_real_eval` is opt-in because it needs a running Ollama and a PDF. It
+skips (and therefore passes) when `READIUM_RAG_REAL_PDF` is unset:
+
+```bash
+QTEST_FUNCTION_TIMEOUT=1800000 READIUM_RAG_REAL_PDF=/abs/path/paper.pdf \
+READIUM_OLLAMA_CHAT_MODEL=qwen2.5:3b READIUM_OLLAMA_EMBED_MODEL=bge-m3 \
+READIUM_RAG_REAL_REPORT="$PWD/build/rag-real-eval.json" \
+  ./build/tests/unit/test_rag_real_eval
+```
+
+QtTest aborts a function after five minutes by default; the explicit
+`QTEST_FUNCTION_TIMEOUT` covers indexing plus ten real generations.
+
+The report records per-question citations, gold-page hits, answer omission,
+graph-expansion coverage and GUI-thread heartbeat gaps.
+
 ## Rules
 
 - When changing code under `app/` or `tests/`, add or update tests for the behavior change

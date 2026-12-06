@@ -26,6 +26,26 @@ void writeValues(QSettings& settings, const RagSettings& values) {
     settings.setValue(key(kChatModelKey), values.chatModel);
     settings.setValue(key(kAnswerEnabledKey), values.answerEnabled);
     settings.setValue(key(kMigratedKey), true);
+    settings.setValue(QStringLiteral("rag/hardInterceptionEnabled"),
+                      values.hardInterceptionEnabled);
+    settings.setValue(QStringLiteral("rag/fullDocumentModeEnabled"),
+                      values.fullDocumentModeEnabled);
+    settings.setValue(QStringLiteral("rag/graphExpansionEnabled"),
+                      values.graphExpansionEnabled);
+    settings.setValue(QStringLiteral("rag/queryRewriteEnabled"),
+                      values.queryRewriteEnabled);
+    settings.setValue(QStringLiteral("rag/visionAttachmentEnabled"),
+                      values.visionAttachmentEnabled);
+    settings.setValue(QStringLiteral("rag/llmQueryRewriteEnabled"),
+                      values.llmQueryRewriteEnabled);
+    settings.setValue(QStringLiteral("rag/chatVisionCapable"),
+                      values.chatVisionCapable);
+    settings.setValue(QStringLiteral("rag/requestTimeoutMs"),
+                      values.requestTimeoutMs);
+    settings.setValue(QStringLiteral("rag/keepAlivePolicy"),
+                      static_cast<int>(values.keepAlivePolicy));
+    settings.setValue(QStringLiteral("rag/gatingRulesPath"),
+                      values.gatingRulesPath);
 }
 
 QString baseUrl(const QString& endpoint) {
@@ -100,7 +120,33 @@ RagSettings RagSettings::load(QSettings& settings) {
     values.chatModel = settings.value(key(kChatModelKey)).toString().trimmed();
     values.answerEnabled =
         settings.value(key(kAnswerEnabledKey), false).toBool();
-    return values;
+    values.hardInterceptionEnabled =
+        settings.value(QStringLiteral("rag/hardInterceptionEnabled"), true)
+            .toBool();
+    values.fullDocumentModeEnabled =
+        settings.value(QStringLiteral("rag/fullDocumentModeEnabled"), true)
+            .toBool();
+    values.graphExpansionEnabled =
+        settings.value(QStringLiteral("rag/graphExpansionEnabled"), true)
+            .toBool();
+    values.queryRewriteEnabled =
+        settings.value(QStringLiteral("rag/queryRewriteEnabled"), false)
+            .toBool();
+    values.visionAttachmentEnabled =
+        settings.value(QStringLiteral("rag/visionAttachmentEnabled"), false)
+            .toBool();
+    values.llmQueryRewriteEnabled =
+        settings.value(QStringLiteral("rag/llmQueryRewriteEnabled"), false)
+            .toBool();
+    values.chatVisionCapable =
+        settings.value(QStringLiteral("rag/chatVisionCapable"), false).toBool();
+    values.requestTimeoutMs =
+        settings.value(QStringLiteral("rag/requestTimeoutMs"), 120000).toInt();
+    values.keepAlivePolicy = static_cast<KeepAlivePolicy>(
+        settings.value(QStringLiteral("rag/keepAlivePolicy"), 0).toInt());
+    values.gatingRulesPath =
+        settings.value(QStringLiteral("rag/gatingRulesPath")).toString();
+    return values.normalized();
 }
 
 bool RagSettings::save(QString* error) const {
@@ -149,6 +195,20 @@ RagSettings RagSettings::normalized() const {
     values.embedModel = embedModel.trimmed();
     values.embedVersion = embedVersion.trimmed();
     values.chatModel = chatModel.trimmed();
+    values.gatingRulesPath = gatingRulesPath.trimmed();
+    if (values.requestTimeoutMs <= 0)
+        values.requestTimeoutMs = 120000;
+    switch (values.keepAlivePolicy) {
+        case KeepAlivePolicy::FollowServerDefault:
+        case KeepAlivePolicy::ReleaseAfterReply:
+        case KeepAlivePolicy::ExtendRetention:
+            break;
+        default:
+            values.keepAlivePolicy = KeepAlivePolicy::FollowServerDefault;
+            break;
+    }
+    if (values.chatModel.isEmpty())
+        values.chatVisionCapable = false;
     return values;
 }
 
@@ -194,7 +254,18 @@ bool RagSettings::operator==(const RagSettings& other) const {
     // embedVersion is a legacy field and no longer describes the embedding
     // identity; changing only it must not trigger a settings reapply.
     return endpoint == other.endpoint && embedModel == other.embedModel &&
-           chatModel == other.chatModel && answerEnabled == other.answerEnabled;
+           chatModel == other.chatModel &&
+           answerEnabled == other.answerEnabled &&
+           hardInterceptionEnabled == other.hardInterceptionEnabled &&
+           fullDocumentModeEnabled == other.fullDocumentModeEnabled &&
+           graphExpansionEnabled == other.graphExpansionEnabled &&
+           queryRewriteEnabled == other.queryRewriteEnabled &&
+           visionAttachmentEnabled == other.visionAttachmentEnabled &&
+           llmQueryRewriteEnabled == other.llmQueryRewriteEnabled &&
+           chatVisionCapable == other.chatVisionCapable &&
+           requestTimeoutMs == other.requestTimeoutMs &&
+           keepAlivePolicy == other.keepAlivePolicy &&
+           gatingRulesPath == other.gatingRulesPath;
 }
 
 }  // namespace Rag
