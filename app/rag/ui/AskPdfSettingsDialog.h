@@ -12,6 +12,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QShowEvent;
+class QSpinBox;
 
 namespace Rag {
 
@@ -50,6 +51,7 @@ private:
     void setStatus(QLabel* label, const OllamaProbe::Result& result,
                    const QString& readyText);
     void resetStatuses();
+    void updateVisionCapability();
 
     RagSettings m_initial;
     OllamaProbe* m_probe = nullptr;
@@ -57,6 +59,18 @@ private:
     QComboBox* m_embedCombo = nullptr;
     QComboBox* m_chatCombo = nullptr;
     QCheckBox* m_answerCheck = nullptr;
+    QCheckBox* m_hardInterceptionCheck = nullptr;
+    QCheckBox* m_fullDocumentCheck = nullptr;
+    QCheckBox* m_graphCheck = nullptr;
+    QCheckBox* m_rewriteCheck = nullptr;
+    QCheckBox* m_llmRewriteCheck = nullptr;
+    QCheckBox* m_visionCheck = nullptr;
+    QComboBox* m_keepAliveCombo = nullptr;
+    QSpinBox* m_timeoutSpin = nullptr;
+    QLineEdit* m_gatingRulesEdit = nullptr;
+    QLabel* m_visionStatus = nullptr;
+    QStringList m_visionModels;
+    bool m_chatVisionCapable = false;
     QLabel* m_serviceStatus = nullptr;
     QLabel* m_embeddingStatus = nullptr;
     QLabel* m_chatStatus = nullptr;

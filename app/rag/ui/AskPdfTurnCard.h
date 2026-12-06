@@ -27,6 +27,7 @@ public:
 signals:
     void copyRequested(const QString& text);
     void regenerateRequested(const QString& turnId);
+    void forceAnswerRequested(const QString& turnId, quint64 generation);
     void stopRequested();
     void citationActivated(const QString& chunkId);
     void settingsRequested();
@@ -35,6 +36,8 @@ private:
     void refresh();
     void refreshAnswer();
     void refreshCitations();
+    void refreshDiagnostics();
+    void refreshCandidates();
     void onAnchorClicked(const QUrl& url);
     static QString citationLabel(const RagCitation& citation);
 
@@ -43,7 +46,11 @@ private:
     QTextBrowser* m_answer = nullptr;
     QLabel* m_skeleton = nullptr;
     QLabel* m_status = nullptr;
+    QLabel* m_diagnostics = nullptr;
     QListWidget* m_citations = nullptr;
+    QListWidget* m_candidates = nullptr;
+    QPushButton* m_forceButton = nullptr;
+    bool m_forcePending = false;
     QPushButton* m_expandButton = nullptr;
     QPushButton* m_copyButton = nullptr;
     QPushButton* m_regenerateButton = nullptr;

@@ -13,6 +13,9 @@ struct EvidenceExpansion {
      */
     int maxCharacters = 2400;
     bool allowAdjacentPage = true;
+    bool graphEnabled = true;
+    int maxLinksPerHit = 2;
+    int maxTotalGraphExpandedChunks = 4;
 };
 
 /**
@@ -26,11 +29,11 @@ struct EvidenceExpansion {
  */
 class EvidenceExpander {
 public:
-    static QVector<RagEvidence> expand(const QVector<RagEvidence>& evidence,
-                                       const RagIndexStore& store,
-                                       const DocumentKey& document,
-                                       const EvidenceExpansion& options = {},
-                                       QString* error = nullptr);
+    static QVector<RagEvidence> expand(
+        const QVector<RagEvidence>& evidence, const RagIndexStore& store,
+        const DocumentKey& document, const EvidenceExpansion& options = {},
+        QString* error = nullptr,
+        const RagCancellationToken* cancellation = nullptr);
 
     /** Merge evidence whose source ranges overlap or touch. */
     static QVector<RagEvidence> mergeRanges(

@@ -5,6 +5,7 @@
 #include <QVector>
 
 #include "rag/domain/RagTypes.h"
+#include "rag/index/DocumentStructureGraph.h"
 
 namespace Rag {
 
@@ -16,6 +17,35 @@ public:
         QString text;
         QVector<float> vector;
     };
+    struct GraphSnapshot {
+        QString documentHash;
+        QString chunkerPolicy;
+        QString indexBuildId;
+        QString linkPolicy;
+        QVector<RagEvidence> chunks;
+    };
+
+    static QStringList queryTermsFor(const QString& query);
+    static QString normalizedFtsQuery(const QString& query);
+
+    QVector<RagEvidence> allEvidence(
+        const DocumentKey& document, QString* error = nullptr,
+        const RagCancellationToken* cancellation = nullptr) const;
+    bool graphSnapshot(const DocumentKey& document, GraphSnapshot* snapshot,
+                       const RagCancellationToken& cancellation = {},
+                       QString* error = nullptr);
+    bool publishGraphLinks(const GraphSnapshot& snapshot,
+                           const QVector<DocumentStructureLink>& links,
+                           const RagCancellationToken& cancellation = {},
+                           QString* error = nullptr);
+    bool ensureGraphLinks(const DocumentKey& document,
+                          const RagCancellationToken& cancellation = {},
+                          QString* error = nullptr);
+    QVector<RagEvidence> linkedEvidence(const DocumentKey& document,
+                                        const RagEvidence& anchor,
+                                        int limit = 2,
+                                        QString* error = nullptr) const;
+
     RagIndexStore();
     ~RagIndexStore();
 
@@ -91,6 +121,7 @@ private:
     bool createSchema(QString* error);
     bool migrateSchemaFromVersionZero(QString* error);
     bool ensureChunkerPolicyColumn(QString* error);
+    bool ensureGraphColumns(QString* error);
     bool deleteContentForHash(const QString& documentHash, QString* error);
     static QString ftsQueryFor(const QString& query);
     static QString locationsToJson(const QVector<ChunkPageLocation>& locations);

@@ -1,5 +1,6 @@
 #include "OllamaProbe.h"
 
+#include <QEventLoop>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -154,7 +155,8 @@ void OllamaProbe::classifyCapabilities(
         for (const auto& entry : models) {
             const auto cached = capabilityCache().constFind(
                 capabilityKey(base, entry.first, entry.second));
-            if (cached != capabilityCache().constEnd()) {
+            if (!entry.second.isEmpty() &&
+                cached != capabilityCache().constEnd()) {
                 state->capabilities.insert(entry.first, cached.value());
             } else {
                 state->queue.append(entry);
@@ -212,10 +214,12 @@ void OllamaProbe::requestNextCapability(
                      }
                      if (!capabilities.isEmpty()) {
                          state->capabilities.insert(entry.first, capabilities);
-                         QMutexLocker lock(&capabilityCacheMutex());
-                         capabilityCache().insert(
-                             capabilityKey(base, entry.first, entry.second),
-                             capabilities);
+                         if (!entry.second.isEmpty()) {
+                             QMutexLocker lock(&capabilityCacheMutex());
+                             capabilityCache().insert(
+                                 capabilityKey(base, entry.first, entry.second),
+                                 capabilities);
+                         }
                      }
                  }
                  // A failed lookup stays unresolved and is retried on the next
@@ -237,6 +241,7 @@ void OllamaProbe::finishCapabilities(
     Result out = state->result;
     out.embeddingModels.clear();
     out.chatModels.clear();
+    out.visionModels.clear();
     out.unknownModels.clear();
     for (const auto& entry : state->all) {
         const QString& name = entry.first;
@@ -247,6 +252,8 @@ void OllamaProbe::finishCapabilities(
             out.chatModels.append(name);
             continue;
         }
+        if (capabilities.contains(QStringLiteral("vision")))
+            out.visionModels.append(name);
         const bool embedding =
             capabilities.contains(QStringLiteral("embedding"));
         const bool chat = capabilities.contains(QStringLiteral("completion"));
@@ -383,6 +390,86 @@ void OllamaProbe::testChat(const QString& endpoint, const QString& model,
              }
              emit chatTested(checked);
          });
+}
+
+bool OllamaProbe::modelSupportsVision(const QString& endpoint,
+                                      const QString& model,
+                                      const RagCancellationToken& cancel,
+                                      QString* error) {
+    if (error)
+        error->clear();
+    if (cancel.isCancelled()) {
+        if (error)
+            *error = QStringLiteral("视觉能力检查已取消或超时");
+        return false;
+    }
+    bool valid = false;
+    const QString base = RagSettings::normalizedEndpoint(endpoint, &valid);
+    if (!valid || model.trimmed().isEmpty()) {
+        if (error)
+            *error = QStringLiteral("视觉能力检查需要本机服务地址与模型");
+        return false;
+    }
+    QNetworkAccessManager manager;
+    manager.setProxy(QNetworkProxy::NoProxy);
+    QNetworkRequest request(QUrl(joinEndpoint(base, "/api/show")));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::ManualRedirectPolicy);
+    request.setHeader(QNetworkRequest::ContentTypeHeader,
+                      QStringLiteral("application/json"));
+    const QJsonObject payload{{QStringLiteral("model"), model.trimmed()}};
+    QNetworkReply* reply = manager.post(
+        request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    bool timedOut = false;
+    QObject::connect(&timeout, &QTimer::timeout, reply, [&]() {
+        timedOut = true;
+        reply->abort();
+    });
+    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
+    const qint64 remaining = cancel.deadline.remainingTime();
+    timeout.start(remaining < 0 ? 5000
+                                : static_cast<int>(qBound<qint64>(
+                                      qint64(1), remaining, qint64(5000))));
+    QTimer cancellationPoll;
+    QObject::connect(&cancellationPoll, &QTimer::timeout, reply, [&]() {
+        if (cancel.isCancelled())
+            reply->abort();
+    });
+    cancellationPoll.start(25);
+    if (!reply->isFinished())
+        loop.exec();
+    timeout.stop();
+    cancellationPoll.stop();
+    if (cancel.isCancelled() || timedOut) {
+        if (error)
+            *error = QStringLiteral("视觉能力检查已取消或超时");
+        return false;
+    }
+    const QByteArray body = readBody(reply);
+    const auto result = classify(reply, body, base, model);
+    const int httpStatus =
+        reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (!result.isReady() || httpStatus != 200) {
+        if (error)
+            *error = result.message.isEmpty()
+                         ? QStringLiteral("视觉能力检查失败")
+                         : result.message;
+        return false;
+    }
+    const auto capabilities = QJsonDocument::fromJson(body)
+                                  .object()
+                                  .value(QStringLiteral("capabilities"))
+                                  .toArray();
+    for (const auto& capability : capabilities) {
+        if (capability.toString() == QStringLiteral("vision"))
+            return true;
+    }
+    if (error)
+        *error = QStringLiteral("当前模型未确认支持视觉输入");
+    return false;
 }
 
 void OllamaProbe::cancelAll() {

@@ -13,8 +13,8 @@ QStringList conversationFromTurns(const QVector<RagConversationTurn>& turns) {
         if (question.isEmpty() || answer.isEmpty()) {
             continue;
         }
-        conversation.append(question.left(2000));
-        conversation.append(answer.left(4000));
+        conversation.append(question);
+        conversation.append(answer);
     }
     return conversation;
 }

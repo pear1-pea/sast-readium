@@ -28,6 +28,7 @@ Index of all project documentation. The agent entry point is
 
 - [Overview](features/index.md)
 - [Ask PDF](features/ask-pdf.md) — local evidence search, optional embeddings and chat
+- [Ask PDF v4.1 notes](features/ask-pdf-v4.1-notes.md) — contract deviations, gating report v3, metric ownership
 - [Thumbnail System](features/thumbnail-system.md) — Chrome-style PDF thumbnails
 - [Single-page View Design](features/single-page-view-design.md) — scenarios, execution flows, data contracts, and test evidence
 

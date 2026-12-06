@@ -12,6 +12,7 @@
 #include "rag/extract/PdfChunker.h"
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
+#include "rag/retrieve/RetrievalGating.h"
 
 using namespace Rag;
 
@@ -48,6 +49,16 @@ QJsonArray evidenceJson(const QVector<RagEvidence>& evidence) {
                         {"text", item.text},
                         {"locations", locationsJson(item.locations)}});
     return result;
+}
+
+QJsonObject gatingJson(const RetrievalSignals& retrievalSignals) {
+    const auto assessment = RetrievalGating::assess(
+        retrievalSignals, RetrievalGating::defaultBucket(QStringLiteral("en")));
+    return QJsonObject{
+        {"signals", RetrievalGating::signalsToJson(retrievalSignals)},
+        {"lexical_band", int(assessment.lexicalBand)},
+        {"vector_band", int(assessment.vectorBand)},
+        {"assessment", RetrievalGating::assessmentToJson(assessment)}};
 }
 
 QSet<int> coveredPositions(const QVector<RagEvidence>& evidence,
@@ -253,8 +264,10 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
             for (const auto& question : questions) {
                 QElapsedTimer queryTimer;
                 queryTimer.start();
-                const auto retrieved = retriever.retrieve(
-                    store, document, question.query, 3, nullptr, {}, &error);
+                RetrievalSignals retrievalSignals;
+                const auto retrieved =
+                    retriever.retrieve(store, document, question.query, 3,
+                                       nullptr, {}, &error, &retrievalSignals);
                 QVERIFY2(error.isEmpty(), qPrintable(error));
                 const qint64 retrievalNs = queryTimer.nsecsElapsed();
                 const auto request = ContextAssembler::assemble(
@@ -289,6 +302,7 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
                     {"sent_evidence", evidenceJson(request.evidence)},
                     {"actual_context", request.context},
                     {"context_characters", int(request.context.size())},
+                    {"gating", gatingJson(retrievalSignals)},
                     {"retrieval_duplicate_characters",
                      duplicateCharacters(retrieved, document)},
                     {"context_duplicate_characters",
@@ -313,8 +327,10 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
             for (const auto& question : questions) {
                 QElapsedTimer queryTimer;
                 queryTimer.start();
-                const auto retrieved = retriever.retrieve(
-                    store, document, question.query, 3, nullptr, {}, &error);
+                RetrievalSignals retrievalSignals;
+                const auto retrieved =
+                    retriever.retrieve(store, document, question.query, 3,
+                                       nullptr, {}, &error, &retrievalSignals);
                 QVERIFY2(error.isEmpty(), qPrintable(error));
                 const qint64 retrievalNs = queryTimer.nsecsElapsed();
                 // Production expands neighbours before budgeting; the token
@@ -359,6 +375,7 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
                     {"sent_evidence", evidenceJson(request.evidence)},
                     {"actual_context", request.context},
                     {"context_characters", int(request.context.size())},
+                    {"gating", gatingJson(retrievalSignals)},
                     {"skipped_evidence_ids",
                      QJsonArray::fromStringList(request.skippedEvidenceIds)},
                     {"dropped_history_turns", request.droppedHistoryTurns},
@@ -386,7 +403,9 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
             {"runs", runs}});
     }
     const QJsonObject report{
-        {"schema_version", 2},
+        {"schema_version", 3},
+        {"report_kind", "synthetic-policy-baseline"},
+        {"split", "synthetic_baseline"},
         {"fixture", "synthetic-policy-v1"},
         {"document_hash", document.contentHash},
         {"scope",

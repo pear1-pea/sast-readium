@@ -32,7 +32,12 @@ public:
                                         const QVector<RagEvidence>& evidence,
                                         const QStringList& conversation,
                                         const ChatBudget& budget = {});
+    static ChatRequest assembleFullDocument(
+        const QString& question, const QVector<RagEvidence>& evidence,
+        const QStringList& conversation, const ChatBudget& budget = {},
+        const RagCancellationToken* cancellation = nullptr);
     static QJsonArray messages(const ChatRequest& request);
+    static void fitImagesToBudget(ChatRequest& request);
     // UTF-8 byte estimate with message overhead, not a model tokenizer.
     static qint64 estimateInputTokens(const ChatRequest& request);
     static QString budgetError(const ChatRequest& request);

@@ -31,6 +31,9 @@ private slots:
     void chatOnlySaveDoesNotEnableEmbedding();
     void urlsUseConfiguredEndpoint();
     void invalidEndpointIsRejected();
+    void advancedDefaultsAndMigration();
+    void advancedSettingsRoundTrip();
+    void invalidAdvancedSettingsNormalize();
 };
 
 void TestRagSettings::init() {
@@ -302,6 +305,76 @@ void TestRagSettings::invalidEndpointIsRejected() {
     values.endpoint = QStringLiteral("http://192.168.1.4:11434");
     QVERIFY(!values.save(settings, &error));
     QVERIFY(!settings.contains(QStringLiteral("rag/ollama/endpoint")));
+}
+
+void TestRagSettings::advancedDefaultsAndMigration() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QSettings backend(settingsPath(directory), QSettings::IniFormat);
+    backend.setValue(QStringLiteral("rag/ollama/migrated"), true);
+    backend.setValue(QStringLiteral("rag/ollama/chatModel"),
+                     QStringLiteral("local:tag"));
+    const auto settings = RagSettings::load(backend);
+    QVERIFY(settings.hardInterceptionEnabled);
+    QVERIFY(settings.fullDocumentModeEnabled);
+    QVERIFY(settings.graphExpansionEnabled);
+    QVERIFY(!settings.queryRewriteEnabled);
+    QVERIFY(!settings.llmQueryRewriteEnabled);
+    QVERIFY(!settings.visionAttachmentEnabled);
+    QVERIFY(!settings.chatVisionCapable);
+    QCOMPARE(settings.keepAlivePolicy, KeepAlivePolicy::FollowServerDefault);
+    QCOMPARE(settings.requestTimeoutMs, 120000);
+    QVERIFY(settings.gatingRulesPath.isEmpty());
+    QCOMPARE(settings.chatModel, QStringLiteral("local:tag"));
+}
+
+void TestRagSettings::advancedSettingsRoundTrip() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QSettings backend(settingsPath(directory), QSettings::IniFormat);
+    RagSettings values;
+    values.chatModel = QStringLiteral("vision:exact-tag");
+    values.hardInterceptionEnabled = false;
+    values.fullDocumentModeEnabled = false;
+    values.graphExpansionEnabled = false;
+    values.queryRewriteEnabled = true;
+    values.llmQueryRewriteEnabled = true;
+    values.visionAttachmentEnabled = true;
+    values.chatVisionCapable = true;
+    values.requestTimeoutMs = 60000;
+    values.gatingRulesPath = QStringLiteral("calibration/rules.json");
+    for (const auto policy : {KeepAlivePolicy::FollowServerDefault,
+                              KeepAlivePolicy::ReleaseAfterReply,
+                              KeepAlivePolicy::ExtendRetention}) {
+        values.keepAlivePolicy = policy;
+        QVERIFY(values.save(backend));
+        QVERIFY(RagSettings::load(backend) == values);
+    }
+    QCOMPARE(backend.value(QStringLiteral("rag/requestTimeoutMs")).toInt(),
+             60000);
+    auto changed = values;
+    changed.visionAttachmentEnabled = false;
+    QVERIFY(changed != values);
+    changed = values;
+    changed.gatingRulesPath.clear();
+    QVERIFY(changed != values);
+}
+
+void TestRagSettings::invalidAdvancedSettingsNormalize() {
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    QSettings backend(settingsPath(directory), QSettings::IniFormat);
+    backend.setValue(QStringLiteral("rag/ollama/migrated"), true);
+    backend.setValue(QStringLiteral("rag/keepAlivePolicy"), 99);
+    backend.setValue(QStringLiteral("rag/requestTimeoutMs"), -1);
+    backend.setValue(QStringLiteral("rag/chatVisionCapable"), true);
+    const auto values = RagSettings::load(backend);
+    QCOMPARE(values.keepAlivePolicy, KeepAlivePolicy::FollowServerDefault);
+    QCOMPARE(values.requestTimeoutMs, 120000);
+    QVERIFY(!values.chatVisionCapable);
+    RagSettings padded;
+    padded.gatingRulesPath = QStringLiteral(" rules.json ");
+    QCOMPARE(padded.normalized().gatingRulesPath, QStringLiteral("rules.json"));
 }
 
 QTEST_GUILESS_MAIN(TestRagSettings)

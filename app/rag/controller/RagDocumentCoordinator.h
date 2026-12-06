@@ -54,6 +54,7 @@ public slots:
     void retryQuery();
     void askQuestion(const QString& question, int limit = 10);
     void regenerateTurn(const QString& turnId);
+    void forceAnswer(const QString& turnId, quint64 generation);
     void stopActiveTurn();
     void clearConversation();
     RagConversationModel* currentConversationModel() const;
@@ -98,12 +99,14 @@ private:
     void startRetrieval(const QString& turnId, const QString& question,
                         int limit);
     void startGeneration(const QString& turnId);
+    void sendGeneration(const QString& turnId, const ChatRequest& request);
     void ensureConversation(Entry& entry, const QString& path);
     void persistConversation(const QString& path);
     bool hasActiveTurn() const;
     bool isActiveTurn(const QString& turnId, quint64 generation) const;
     void setActiveTurn(const QString& turnId, quint64 generation);
     void clearActiveTurn();
+    void resetRequestDeadline();
     void cancelActiveTurn(RagTurnState terminal);
     void updateEmbeddingState(const QString& path, quint64 generation,
                               RagEmbeddingState state, int embeddedCount,
@@ -137,6 +140,7 @@ private:
     quint64 m_chatGeneration = 0;
     RagCancellationToken m_queryCancellation;
     QPointer<ChatTask> m_chatTask;
+    QVector<PageImage> m_pageImages;
     QString m_lastQuery;
     QVector<RagEvidence> m_lastEvidence;
     std::shared_ptr<RagConversationStore> m_conversationStore;

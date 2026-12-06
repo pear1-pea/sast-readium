@@ -80,6 +80,20 @@ AskPdfTurnCard::AskPdfTurnCard(const RagConversationTurn& turn, QWidget* parent)
     m_status = new QLabel(this);
     m_status->setObjectName(QStringLiteral("turnStatus"));
     m_status->setWordWrap(true);
+    m_status->setTextFormat(Qt::PlainText);
+
+    m_diagnostics = new QLabel(this);
+    m_diagnostics->setObjectName(QStringLiteral("turnDiagnostics"));
+    m_diagnostics->setWordWrap(true);
+    m_diagnostics->setTextFormat(Qt::PlainText);
+    m_diagnostics->setTextInteractionFlags(Qt::TextSelectableByMouse);
+
+    m_candidates = new QListWidget(this);
+    m_candidates->setObjectName(QStringLiteral("turnCandidateList"));
+    m_candidates->setAccessibleName(QStringLiteral("相关证据片段"));
+    m_candidates->setWordWrap(true);
+    m_candidates->setMaximumHeight(180);
+    m_candidates->hide();
 
     m_citations = new QListWidget(this);
     m_citations->setObjectName(QStringLiteral("turnCitationList"));
@@ -102,6 +116,9 @@ AskPdfTurnCard::AskPdfTurnCard(const RagConversationTurn& turn, QWidget* parent)
     m_retryButton->setObjectName(QStringLiteral("turnRetryButton"));
     m_settingsButton = new QPushButton(QStringLiteral("检查本地模型"), this);
     m_settingsButton->setObjectName(QStringLiteral("turnSettingsButton"));
+    m_forceButton = new QPushButton(QStringLiteral("仍然回答本次问题"), this);
+    m_forceButton->setObjectName(QStringLiteral("turnForceAnswerButton"));
+    actions->addWidget(m_forceButton);
     actions->addWidget(m_expandButton);
     actions->addWidget(m_copyButton);
     actions->addWidget(m_regenerateButton);
@@ -114,6 +131,8 @@ AskPdfTurnCard::AskPdfTurnCard(const RagConversationTurn& turn, QWidget* parent)
     layout->addWidget(m_skeleton);
     layout->addWidget(m_answer);
     layout->addWidget(m_status);
+    layout->addWidget(m_diagnostics);
+    layout->addWidget(m_candidates);
     layout->addWidget(m_citations);
     layout->addLayout(actions);
 
@@ -126,6 +145,21 @@ AskPdfTurnCard::AskPdfTurnCard(const RagConversationTurn& turn, QWidget* parent)
             emit copyRequested(m_turn.answerText);
         }
     });
+    connect(m_forceButton, &QPushButton::clicked, this, [this]() {
+        if (m_turn.state != RagTurnState::AwaitingApproval ||
+            m_turn.evidence.isEmpty() || m_forcePending) {
+            return;
+        }
+        m_forcePending = true;
+        m_forceButton->setEnabled(false);
+        emit forceAnswerRequested(m_turn.id, m_turn.generation);
+    });
+    connect(m_candidates, &QListWidget::itemClicked, this,
+            [this](QListWidgetItem* item) {
+                if (item) {
+                    emit citationActivated(item->data(Qt::UserRole).toString());
+                }
+            });
     connect(m_regenerateButton, &QPushButton::clicked, this,
             [this]() { emit regenerateRequested(m_turn.id); });
     connect(m_retryButton, &QPushButton::clicked, this,
@@ -152,6 +186,10 @@ AskPdfTurnCard::AskPdfTurnCard(const RagConversationTurn& turn, QWidget* parent)
 
 void AskPdfTurnCard::setTurn(const RagConversationTurn& turn) {
     const RagTurnState previous = m_turn.state;
+    if (m_turn.id != turn.id || m_turn.generation != turn.generation ||
+        previous != turn.state) {
+        m_forcePending = false;
+    }
     m_turn = turn;
     const bool sameStreamingState = previous == RagTurnState::Generating &&
                                     turn.state == RagTurnState::Generating;
@@ -188,6 +226,13 @@ void AskPdfTurnCard::refresh() {
             break;
         case RagTurnState::Ready:
             break;
+        case RagTurnState::AwaitingApproval:
+            status = m_turn.evidence.isEmpty()
+                         ? QStringLiteral("没有找到可用于回答的证据。")
+                         : QStringLiteral(
+                               "检索证据相关性较低，已暂停回答。请核对下方片段"
+                               "；继续回答可能缺少依据。");
+            break;
     }
     const bool loading = m_turn.state == RagTurnState::Retrieving ||
                          (m_turn.state == RagTurnState::Generating &&
@@ -201,6 +246,11 @@ void AskPdfTurnCard::refresh() {
 
     refreshAnswer();
     refreshCitations();
+    refreshDiagnostics();
+    refreshCandidates();
+    m_forceButton->setVisible(m_turn.state == RagTurnState::AwaitingApproval &&
+                              !m_turn.evidence.isEmpty());
+    m_forceButton->setEnabled(!m_forcePending);
 
     const bool hasAnswer = !m_turn.answerText.isEmpty();
     m_copyButton->setVisible(hasAnswer);
@@ -263,6 +313,74 @@ void AskPdfTurnCard::refreshCitations() {
         item->setToolTip(citation.snippet);
     }
     m_citations->setVisible(!m_turn.citations.isEmpty());
+}
+
+void AskPdfTurnCard::refreshDiagnostics() {
+    QStringList details;
+    if (!m_turn.evidence.isEmpty()) {
+        if (m_turn.mode == RetrievalMode::FullDocument) {
+            details.append(QStringLiteral("全文模式"));
+        } else {
+            switch (m_turn.assessment.level) {
+                case EvidenceConfidence::High:
+                    details.append(QStringLiteral("检索证据相关性：高"));
+                    break;
+                case EvidenceConfidence::Medium:
+                    details.append(
+                        QStringLiteral("检索证据相关性：中，请核对引用"));
+                    break;
+                case EvidenceConfidence::Low:
+                    details.append(
+                        QStringLiteral("检索证据相关性：低，回答可能缺少依据"));
+                    break;
+                case EvidenceConfidence::Unassessed:
+                    details.append(
+                        QStringLiteral("检索证据相关性尚未评定，请核对引用"));
+                    break;
+            }
+        }
+    }
+    if (m_turn.unverifiedAnswer && m_turn.state == RagTurnState::Ready) {
+        details.append(QStringLiteral("回答未附有效引用，内容尚未验证。"));
+    }
+    if (!m_turn.imageFallbackReason.isEmpty()) {
+        details.append(m_turn.imageFallbackReason);
+    }
+    if (!m_turn.warningReason.isEmpty()) {
+        details.append(m_turn.warningReason);
+    }
+    m_diagnostics->setText(details.join(QLatin1Char('\n')));
+    m_diagnostics->setVisible(!details.isEmpty());
+}
+
+void AskPdfTurnCard::refreshCandidates() {
+    if (m_turn.state != RagTurnState::AwaitingApproval) {
+        m_candidates->hide();
+        m_candidates->clear();
+        return;
+    }
+    m_candidates->clear();
+    QStringList ids;
+    for (const RagEvidence& evidence : m_turn.evidence) {
+        if (evidence.chunkId.isEmpty() || evidence.text.trimmed().isEmpty() ||
+            ids.contains(evidence.chunkId)) {
+            continue;
+        }
+        RagCitation preview;
+        preview.chunkId = evidence.chunkId;
+        preview.pageStart = evidence.pageStart;
+        preview.pageEnd = evidence.pageEnd;
+        preview.sectionPath = evidence.sectionPath;
+        preview.snippet = evidence.text.simplified().left(220);
+        auto* item = new QListWidgetItem(citationLabel(preview), m_candidates);
+        item->setData(Qt::UserRole, evidence.chunkId);
+        item->setToolTip(evidence.text);
+        ids.append(evidence.chunkId);
+        if (ids.size() == 3) {
+            break;
+        }
+    }
+    m_candidates->setVisible(m_candidates->count() > 0);
 }
 
 void AskPdfTurnCard::onAnchorClicked(const QUrl& url) {

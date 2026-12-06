@@ -212,6 +212,8 @@ private slots:
     void cancelDropsResult();
     void staleResultIsDropped();
     void capabilitiesSplitModelLists();
+    void visionCapabilityRequiresExplicitDeclaration();
+    void freshVisionCheckHonorsDeadlineAndCancellation();
     void unknownCapabilitiesStayInBothLists();
     void unrelatedCapabilitiesStayInBothLists();
     void capabilitiesAreCachedAcrossFetches();
@@ -480,6 +482,78 @@ void TestOllamaProbe::cancelDuringCapabilityLookupDropsResult() {
     probe.cancelAll();
     QTest::qWait(500);
     QCOMPARE(spy.count(), 0);
+}
+
+void TestOllamaProbe::visionCapabilityRequiresExplicitDeclaration() {
+    FakeOllama server;
+    const QString tag = QStringLiteral("vision-model:exact-tag");
+    server.models.append(tag);
+    server.capabilities.insert(
+        tag, {QStringLiteral("completion"), QStringLiteral("vision")});
+    QVERIFY(server.listen());
+    OllamaProbe probe;
+    QSignalSpy spy(&probe, &OllamaProbe::modelsFetched);
+    probe.fetchModels(server.endpoint());
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 5000);
+    auto result = spy.first().first().value<OllamaProbe::Result>();
+    QCOMPARE(result.visionModels, QStringList{tag});
+    QVERIFY(result.chatModels.contains(tag));
+    server.showFails = true;
+    server.digest = QUuid::createUuid().toString();
+    probe.fetchModels(server.endpoint());
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 2, 5000);
+    result = spy.at(1).first().value<OllamaProbe::Result>();
+    QVERIFY(result.visionModels.isEmpty());
+    QVERIFY(result.unknownModels.contains(tag));
+
+    // Without a digest there is no stable cache identity for a model build.
+    server.showFails = false;
+    server.digest.clear();
+    probe.fetchModels(server.endpoint());
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 3, 5000);
+    QVERIFY(
+        spy.at(2).first().value<OllamaProbe::Result>().visionModels.contains(
+            tag));
+    server.capabilities[tag] = {QStringLiteral("completion")};
+    probe.fetchModels(server.endpoint());
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 4, 5000);
+    QVERIFY(
+        spy.at(3).first().value<OllamaProbe::Result>().visionModels.isEmpty());
+}
+
+void TestOllamaProbe::freshVisionCheckHonorsDeadlineAndCancellation() {
+    FakeOllama server;
+    const QString tag = QStringLiteral("vision:latest");
+    server.capabilities.insert(
+        tag, {QStringLiteral("completion"), QStringLiteral("vision")});
+    QVERIFY(server.listen());
+    QString error;
+    QVERIFY(
+        OllamaProbe::modelSupportsVision(server.endpoint(), tag, {}, &error));
+    QVERIFY(error.isEmpty());
+    server.capabilities[tag] = {QStringLiteral("completion")};
+    QVERIFY(
+        !OllamaProbe::modelSupportsVision(server.endpoint(), tag, {}, &error));
+    QVERIFY(!error.isEmpty());
+    QCOMPARE(server.showRequests, 2);
+
+    server.hang = true;
+    RagCancellationToken deadline;
+    deadline.deadline = QDeadlineTimer(30);
+    QVERIFY(!OllamaProbe::modelSupportsVision(server.endpoint(), tag, deadline,
+                                              &error));
+    QVERIFY(!error.isEmpty());
+    RagCancellationToken cancelled;
+    QTimer::singleShot(20, this, [cancelled]() { cancelled.cancel(); });
+    QVERIFY(!OllamaProbe::modelSupportsVision(server.endpoint(), tag, cancelled,
+                                              &error));
+    QVERIFY(cancelled.isCancelled());
+    RagCancellationToken expired;
+    expired.cancel();
+    QVERIFY(!OllamaProbe::modelSupportsVision(server.endpoint(), tag, expired,
+                                              &error));
+    QVERIFY(!OllamaProbe::modelSupportsVision(
+        QStringLiteral("http://remote.invalid"), tag, {}, &error));
 }
 
 QTEST_GUILESS_MAIN(TestOllamaProbe)

@@ -6,24 +6,33 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QJsonDocument>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThreadPool>
+#include <QTimer>
 #include <QUuid>
 #include <QtConcurrent>
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <utility>
 
 #include "model/DocumentModel.h"
 #include "rag/chat/ContextAssembler.h"
 #include "rag/chat/OllamaChatProvider.h"
+#include "rag/chat/PageImageRenderer.h"
 #include "rag/embedding/OllamaEmbeddingProvider.h"
 #include "rag/extract/PdfChunker.h"
 #include "rag/extract/PdfTextExtractor.h"
 #include "rag/index/RagIndexStore.h"
+#include "rag/probe/OllamaProbe.h"
 #include "rag/retrieve/EvidenceExpander.h"
 #include "rag/retrieve/HybridRetriever.h"
+#include "rag/retrieve/QueryRewrite.h"
+#include "rag/retrieve/RetrievalGating.h"
 #include "utils/LoggingMacros.h"
 
 namespace Rag {
@@ -45,6 +54,13 @@ struct QueryJobResult {
     QVector<RagEvidence> evidence;
     QString error;
     bool indexMissing = false;
+    RetrievalMode mode = RetrievalMode::HybridSearch;
+    RetrievalAssessment assessment;
+    int retrievalAttempts = 0;
+    QVector<PageImage> images;
+    ChatRequest request;
+    QString imageFallbackReason;
+    QString warningReason;
 };
 
 bool isIndexingState(RagIndexState state) {
@@ -145,8 +161,13 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
     const quint64 queryGeneration = ++m_queryGeneration;
     emit answerBusyChanged(true);
     emit evidenceReady({});
-    m_queryCancellation = {};
+    resetRequestDeadline();
+    m_pageImages.clear();
     const RagCancellationToken queryCancellation = m_queryCancellation;
+    const auto& entry = m_entries[m_currentPath];
+    const QStringList history = historyForPrompt(entry.conversation->turns(),
+                                                 entry.historyEpoch, turnId);
+    const quint64 turnGeneration = entry.conversation->turn(turnId)->generation;
     const QString path = m_currentPath;
     const QString documentHash = snapshot.key.contentHash;
     auto* watcher = new QFutureWatcher<QueryJobResult>(this);
@@ -176,6 +197,16 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
                     emit queryFailed(QStringLiteral("索引已丢失，正在重建"));
                     return;
                 }
+                if (m_queryCancellation.isCancelled()) {
+                    model.setFailure(turnId, RagChatFailure::Timeout,
+                                     QStringLiteral("本轮请求已超时"));
+                    model.setState(turnId, RagTurnState::Failed);
+                    clearActiveTurn();
+                    persistConversation(path);
+                    emit answerBusyChanged(false);
+                    emit conversationBusyChanged(false);
+                    return;
+                }
                 if (!result.error.isEmpty()) {
                     m_lastEvidence.clear();
                     model.setFailure(turnId, RagChatFailure::Unknown,
@@ -188,6 +219,14 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
                     return;
                 }
                 model.setEvidence(turnId, result.evidence);
+                model.updateTurn(turnId, [&result](RagConversationTurn& turn) {
+                    turn.mode = result.mode;
+                    turn.assessment = result.assessment;
+                    turn.retrievalAttempts = result.retrievalAttempts;
+                    turn.imageFallbackReason = result.imageFallbackReason;
+                    turn.warningReason = result.warningReason;
+                });
+                m_pageImages = result.images;
                 m_lastEvidence = result.evidence;
                 emit evidenceReady(result.evidence);
                 if (result.evidence.isEmpty()) {
@@ -200,8 +239,23 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
                     emit conversationBusyChanged(false);
                     return;
                 }
+                if (result.mode == RetrievalMode::HybridSearch &&
+                    result.assessment.level == EvidenceConfidence::Low &&
+                    result.assessment.hardInterceptionAllowed &&
+                    m_settings.hardInterceptionEnabled) {
+                    // Waiting for the user is not part of the retrieval
+                    // deadline; replace the token so the armed timeout becomes
+                    // a no-op.
+                    m_queryCancellation = {};
+                    model.setState(turnId, RagTurnState::AwaitingApproval);
+                    setActiveTurn(turnId, model.turn(turnId)->generation);
+                    emit answerBusyChanged(false);
+                    emit conversationBusyChanged(false);
+                    return;
+                }
                 model.setState(turnId, RagTurnState::Generating);
-                startGeneration(turnId);
+                setActiveTurn(turnId, model.turn(turnId)->generation);
+                sendGeneration(turnId, result.request);
             });
 
     const QString databasePath = m_databasePath;
@@ -212,63 +266,249 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
         snapshot.embeddingIdentity == settings.embeddingIdentity();
     const EmbeddingProviderFactory embeddingProviderFactory =
         m_embeddingProviderFactory;
-    watcher->setFuture(
-        QtConcurrent::run([databasePath, document = snapshot.key,
-                           documentPath = snapshot.filePath, question, limit,
-                           queryGeneration, queryCancellation, embeddingsReady,
-                           embeddingProviderFactory, settings]() {
-            QueryJobResult result;
-            result.generation = queryGeneration;
-            result.documentPath = documentPath;
-            result.documentHash = document.contentHash;
+    watcher->setFuture(QtConcurrent::run([databasePath, document = snapshot.key,
+                                          documentPath = snapshot.filePath,
+                                          question, limit, queryGeneration,
+                                          queryCancellation, embeddingsReady,
+                                          embeddingProviderFactory, settings,
+                                          history, turnGeneration]() {
+        QueryJobResult result;
+        result.generation = queryGeneration;
+        result.documentPath = documentPath;
+        result.documentHash = document.contentHash;
 
-            RagIndexStore store;
-            if (!store.open(databasePath, &result.error)) {
-                return result;
-            }
-            QString checkError;
-            const bool exists = store.containsDocument(document, &checkError);
-            const int chunkCount =
-                exists ? store.documentChunkCount(document, &checkError) : 0;
-            if (!checkError.isEmpty()) {
-                result.error = checkError;
-                return result;
-            }
-            if (!exists || chunkCount == 0) {
-                result.indexMissing = true;
-                return result;
-            }
+        RagIndexStore store;
+        if (!store.open(databasePath, &result.error)) {
+            return result;
+        }
+        QString checkError;
+        const bool exists = store.containsDocument(document, &checkError);
+        const int chunkCount =
+            exists ? store.documentChunkCount(document, &checkError) : 0;
+        if (!checkError.isEmpty()) {
+            result.error = checkError;
+            return result;
+        }
+        if (!exists || chunkCount == 0) {
+            result.indexMissing = true;
+            return result;
+        }
 
+        auto expired = [&]() {
+            if (!queryCancellation.isCancelled())
+                return false;
+            result.error = QStringLiteral("本轮请求已取消或超时");
+            return true;
+        };
+        if (expired())
+            return result;
+        ChatRequest assembled;
+        if (settings.fullDocumentModeEnabled) {
+            const auto all =
+                store.allEvidence(document, &result.error, &queryCancellation);
+            if (!result.error.isEmpty() || expired())
+                return result;
+            assembled = ContextAssembler::assembleFullDocument(
+                question, all, history, ChatBudget{}, &queryCancellation);
+            if (assembled.assemblyError.isEmpty()) {
+                result.mode = RetrievalMode::FullDocument;
+                result.evidence = assembled.evidence;
+            }
+        }
+        if (result.mode == RetrievalMode::HybridSearch) {
             const HybridRetriever retriever(databasePath);
-            constexpr int kQueryEmbeddingTimeoutMs = 4000;
+            const int timeout = int(
+                qMin<qint64>(4000, queryCancellation.deadline.remainingTime()));
+            if (expired())
+                return result;
             std::unique_ptr<EmbeddingProvider> provider;
             if (embeddingsReady) {
-                if (embeddingProviderFactory) {
+                if (embeddingProviderFactory)
                     provider = embeddingProviderFactory(
                         settings.embedModel, settings.embedVersion,
-                        settings.endpoint, kQueryEmbeddingTimeoutMs);
-                } else {
+                        settings.endpoint, qMax(1, timeout));
+                else
                     provider = std::make_unique<OllamaEmbeddingProvider>(
                         settings.embedModel, settings.embedVersion,
-                        QUrl(settings.embedUrl()), kQueryEmbeddingTimeoutMs);
+                        QUrl(settings.embedUrl()), qMax(1, timeout));
+            }
+            const bool chinese = question.contains(
+                QRegularExpression(QStringLiteral("[\\x{4e00}-\\x{9fff}]")));
+            const QString language =
+                chinese ? QStringLiteral("zh") : QStringLiteral("en");
+            QVector<GatingBucketRule> rules;
+            if (!settings.gatingRulesPath.isEmpty()) {
+                QFile file(settings.gatingRulesPath);
+                if (!file.open(QIODevice::ReadOnly)) {
+                    result.warningReason = QStringLiteral(
+                        "无法读取校准规则文件，硬性拦截保持关闭");
+                } else {
+                    QString ruleError;
+                    rules = RetrievalGating::ruleSetFromJson(
+                        QJsonDocument::fromJson(file.readAll()).object(),
+                        &ruleError);
+                    if (!ruleError.isEmpty())
+                        result.warningReason =
+                            QStringLiteral("校准规则文件无效：%1")
+                                .arg(ruleError);
                 }
             }
+            const auto assess = [&](const RetrievalSignals& signalsValue) {
+                QString selectionError;
+                const auto rule = RetrievalGating::selectBucket(
+                    rules, language, settings.embedModel, settings.embedVersion,
+                    signalsValue.vectorAvailable, &selectionError);
+                if (!rules.isEmpty()) {
+                    result.warningReason =
+                        selectionError.isEmpty()
+                            ? QString()
+                            : QStringLiteral("校准规则与当前检索模式不匹配：%1")
+                                  .arg(selectionError);
+                }
+                return RetrievalGating::assess(signalsValue, rule);
+            };
+            RetrievalSignals retrievalSignals;
+            QVector<RagEvidence> lexical;
             result.evidence = retriever.retrieve(
                 store, document, question, limit, provider.get(),
-                queryCancellation, &result.error);
-            if (!result.error.isEmpty()) {
+                queryCancellation, &result.error, &retrievalSignals, nullptr,
+                &lexical);
+            retrievalSignals.vectorConfigured = settings.embeddingsEnabled();
+            result.retrievalAttempts = 1;
+            result.assessment = assess(retrievalSignals);
+            if (!result.error.isEmpty() || expired())
                 return result;
+            if (settings.queryRewriteEnabled &&
+                (result.evidence.isEmpty() ||
+                 result.assessment.level == EvidenceConfidence::Low)) {
+                QString rewriteError;
+                const QString rewritten =
+                    settings.llmQueryRewriteEnabled
+                        ? QueryRewrite::rewriteWithModel(
+                              question, settings.chatModel,
+                              QUrl(settings.chatUrl()), queryCancellation,
+                              &rewriteError)
+                        : QueryRewrite::rewrite(question);
+                if (expired())
+                    return result;
+                if (!rewritten.isEmpty() &&
+                    !QueryRewrite::equivalent(
+                        question, rewritten,
+                        retrievalSignals.vectorAvailable)) {
+                    const QVector<RagEvidence> primaryEvidence =
+                        result.evidence;
+                    const RetrievalSignals primarySignals = retrievalSignals;
+                    const RetrievalAssessment primaryAssessment =
+                        result.assessment;
+                    const bool reuse =
+                        RagIndexStore::normalizedFtsQuery(question) ==
+                        RagIndexStore::normalizedFtsQuery(rewritten);
+                    QString alternateError;
+                    QVector<RagEvidence> alternateEvidence = retriever.retrieve(
+                        store, document, rewritten, limit, provider.get(),
+                        queryCancellation, &alternateError, &retrievalSignals,
+                        reuse ? &lexical : nullptr);
+                    ++result.retrievalAttempts;
+                    if (alternateError.isEmpty() &&
+                        !alternateEvidence.isEmpty() && !expired()) {
+                        result.evidence = std::move(alternateEvidence);
+                        retrievalSignals.vectorConfigured =
+                            settings.embeddingsEnabled();
+                        result.assessment = assess(retrievalSignals);
+                    } else {
+                        // A failed or empty alternate query must not erase what
+                        // the primary query already found.
+                        result.evidence = primaryEvidence;
+                        result.error.clear();
+                        retrievalSignals = primarySignals;
+                        result.assessment = primaryAssessment;
+                    }
+                }
             }
+            if (!result.error.isEmpty() || expired())
+                return result;
+            if (settings.graphExpansionEnabled) {
+                QString graphError;
+                store.ensureGraphLinks(document, queryCancellation,
+                                       &graphError);
+                if (expired())
+                    return result;
+            }
+            EvidenceExpansion expansion;
+            expansion.graphEnabled = settings.graphExpansionEnabled;
             result.evidence = EvidenceExpander::expand(
-                result.evidence, store, document, {}, &result.error);
-            if (!result.error.isEmpty()) {
+                result.evidence, store, document, expansion, &result.error,
+                &queryCancellation);
+            if (!result.error.isEmpty() || expired())
                 return result;
-            }
-            if (result.evidence.size() > limit) {
-                result.evidence.resize(limit);
-            }
+            assembled = ContextAssembler::assembleBudgeted(
+                question, result.evidence, history, ChatBudget{});
+        }
+        if (!result.error.isEmpty() || expired())
             return result;
-        }));
+        if (settings.visionAttachmentEnabled && !result.evidence.isEmpty()) {
+            if (!settings.chatVisionCapable) {
+                result.imageFallbackReason =
+                    QStringLiteral("当前模型未确认支持视觉，本次使用文本证据");
+            } else if (expired()) {
+                return result;
+            } else {
+                QString probeError;
+                if (!OllamaProbe::modelSupportsVision(
+                        settings.endpoint, settings.chatModel,
+                        queryCancellation, &probeError)) {
+                    result.imageFallbackReason =
+                        probeError.isEmpty()
+                            ? QStringLiteral(
+                                  "当前模型不支持页面图像，本次使用文本证据")
+                            : probeError;
+                } else {
+                    if (expired())
+                        return result;
+                    QVector<int> pages;
+                    auto ranked = assembled.evidence;
+                    std::stable_sort(
+                        ranked.begin(), ranked.end(),
+                        [](const auto& a, const auto& b) {
+                            const int ar = a.rank < 0
+                                               ? std::numeric_limits<int>::max()
+                                               : a.rank;
+                            const int br = b.rank < 0
+                                               ? std::numeric_limits<int>::max()
+                                               : b.rank;
+                            return ar != br ? ar < br
+                                            : a.pageStart < b.pageStart;
+                        });
+                    for (const auto& item : ranked) {
+                        if (item.pageStart >= 0 &&
+                            !pages.contains(item.pageStart))
+                            pages.append(item.pageStart);
+                        if (pages.size() == 2)
+                            break;
+                    }
+                    QString renderError;
+                    assembled.images = PageImageRenderer::render(
+                        documentPath, document.contentHash, pages,
+                        turnGeneration, queryCancellation, &renderError);
+                    if (expired())
+                        return result;
+                    ContextAssembler::fitImagesToBudget(assembled);
+                    result.images = assembled.images;
+                    result.imageFallbackReason =
+                        renderError.isEmpty() ? assembled.imageFallbackReason
+                                              : renderError;
+                }
+            }
+        }
+        if (expired())
+            return result;
+        assembled.cancellation = queryCancellation;
+        assembled.documentHash = document.contentHash;
+        assembled.generation = turnGeneration;
+        assembled.keepAlivePolicy = settings.keepAlivePolicy;
+        result.request = std::move(assembled);
+        return result;
+    }));
 }
 
 void RagDocumentCoordinator::rebuildCurrentDocument() {
@@ -466,8 +706,9 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
 
     const QString databasePath = m_databasePath;
     const QPointer<RagDocumentCoordinator> guard(this);
+    const bool graphEnabled = m_settings.graphExpansionEnabled;
     watcher->setFuture(QtConcurrent::run([guard, path, databasePath, context,
-                                          forceRebuild]() {
+                                          forceRebuild, graphEnabled]() {
         auto postStage = [guard, path, context](int stageSequence,
                                                 RagIndexState state) {
             if (!guard) {
@@ -552,6 +793,11 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
                     result.error = QStringLiteral("Index contains no chunks");
                 }
             }
+            if (result.state == RagIndexState::Ready && graphEnabled) {
+                QString graphError;
+                store.ensureGraphLinks(result.document, context.cancellation,
+                                       &graphError);
+            }
             return result;
         }
 
@@ -580,7 +826,13 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             return result;
         }
         result.chunkCount = chunks.size();
-        result.state = RagIndexState::Ready;
+        if (graphEnabled) {
+            QString graphError;
+            store.ensureGraphLinks(result.document, context.cancellation,
+                                   &graphError);
+        }
+        result.state = context.isCancelled() ? RagIndexState::Cancelled
+                                             : RagIndexState::Ready;
         return result;
     }));
 }
@@ -853,6 +1105,23 @@ void RagDocumentCoordinator::setActiveTurn(const QString& turnId,
     m_activeTurnGeneration = generation;
 }
 
+void RagDocumentCoordinator::resetRequestDeadline() {
+    m_queryCancellation = {};
+    m_queryCancellation.deadline = QDeadlineTimer(m_settings.requestTimeoutMs);
+    const auto flag = m_queryCancellation.flag;
+    QTimer::singleShot(m_settings.requestTimeoutMs, this, [this, flag]() {
+        if (m_queryCancellation.flag != flag || !hasActiveTurn())
+            return;
+        auto entry = m_entries.find(m_currentPath);
+        if (entry != m_entries.end() && entry->conversation)
+            entry->conversation->setFailure(m_activeTurnId,
+                                            RagChatFailure::Timeout,
+                                            QStringLiteral("本轮请求已超时"));
+        cancelActiveTurn(RagTurnState::Failed);
+        emit answerBusyChanged(false);
+    });
+}
+
 void RagDocumentCoordinator::clearActiveTurn() {
     m_activeTurnId.clear();
     m_activeTurnGeneration = 0;
@@ -969,6 +1238,13 @@ void RagDocumentCoordinator::regenerateTurn(const QString& turnIdRef) {
             turn.failure = RagChatFailure::None;
             turn.error.clear();
             turn.promptTokens.reset();
+            turn.metrics = {};
+            turn.estimatedInputTokens.reset();
+            turn.unverifiedAnswer = false;
+            turn.totalCitationMarkers = 0;
+            turn.unknownCitationMarkers = 0;
+            turn.imageFallbackReason.clear();
+            turn.warningReason.clear();
             turn.state = needsRetrieval ? RagTurnState::Retrieving
                                         : RagTurnState::Generating;
         });
@@ -979,10 +1255,32 @@ void RagDocumentCoordinator::regenerateTurn(const QString& turnIdRef) {
         startRetrieval(turnId, question, 10);
         return;
     }
+    resetRequestDeadline();
+    m_pageImages.clear();
     setActiveTurn(turnId, generation);
     emit answerReset();
     emit answerBusyChanged(true);
     emit conversationBusyChanged(true);
+    startGeneration(turnId);
+}
+
+void RagDocumentCoordinator::forceAnswer(const QString& turnId,
+                                         quint64 generation) {
+    auto it = m_entries.find(m_currentPath);
+    if (it == m_entries.end() || !it->conversation ||
+        !isActiveTurn(turnId, generation))
+        return;
+    const auto* turn = it->conversation->turn(turnId);
+    if (!turn || turn->generation != generation ||
+        turn->state != RagTurnState::AwaitingApproval ||
+        turn->evidence.isEmpty())
+        return;
+    // Approval may have taken arbitrarily long; start a fresh generation
+    // deadline for the request the user just authorized.
+    resetRequestDeadline();
+    it->conversation->setState(turnId, RagTurnState::Generating);
+    emit conversationBusyChanged(true);
+    emit answerBusyChanged(true);
     startGeneration(turnId);
 }
 
@@ -1022,6 +1320,12 @@ void RagDocumentCoordinator::retryQuery() {
                                      turn.citations.clear();
                                      turn.failure = RagChatFailure::None;
                                      turn.error.clear();
+                                     turn.metrics = {};
+                                     turn.estimatedInputTokens.reset();
+                                     turn.unverifiedAnswer = false;
+                                     turn.imageFallbackReason.clear();
+                                     turn.warningReason.clear();
+                                     turn.retrievalAttempts = 0;
                                  });
     setActiveTurn(turnId, 0);
     emit conversationBusyChanged(true);
@@ -1305,10 +1609,78 @@ void RagDocumentCoordinator::startGeneration(const QString& turnId) {
         return;
     }
     const RagConversationTurn turn = *current;
-    // The retrieval path registers generation 0; a regenerated/restored turn
-    // can have a newer generation. Every generation entry must agree with the
-    // generation checked by the task callbacks.
     setActiveTurn(turnId, turn.generation);
+    const auto history =
+        historyForPrompt(it->conversation->turns(), it->historyEpoch, turnId);
+    const QString path = m_currentPath;
+    const QString documentHash = it->snapshot.key.contentHash;
+    const auto cancellation = m_queryCancellation;
+    const auto images = m_pageImages;
+    const auto keepAlivePolicy = m_settings.keepAlivePolicy;
+    const quint64 chatGeneration = ++m_chatGeneration;
+    auto* watcher = new QFutureWatcher<ChatRequest>(this);
+    connect(watcher, &QFutureWatcher<ChatRequest>::finished, this,
+            [this, watcher, turnId, generation = turn.generation,
+             chatGeneration, path, documentHash]() {
+                const auto request = watcher->result();
+                watcher->deleteLater();
+                if (chatGeneration != m_chatGeneration ||
+                    !isActiveTurn(turnId, generation) || path != m_currentPath)
+                    return;
+                const auto entry = m_entries.constFind(path);
+                if (entry == m_entries.cend() ||
+                    entry->snapshot.key.contentHash != documentHash)
+                    return;
+                sendGeneration(turnId, request);
+            });
+    watcher->setFuture(QtConcurrent::run(
+        [turn, history, documentHash, cancellation, images, keepAlivePolicy]() {
+            ChatRequest request;
+            request.cancellation = cancellation;
+            if (cancellation.isCancelled())
+                return request;
+            request =
+                turn.mode == RetrievalMode::FullDocument
+                    ? ContextAssembler::assembleFullDocument(
+                          turn.question, turn.evidence, history, ChatBudget{},
+                          &cancellation)
+                    : ContextAssembler::assembleBudgeted(
+                          turn.question, turn.evidence, history, ChatBudget{});
+            request.cancellation = cancellation;
+            request.documentHash = documentHash;
+            request.generation = turn.generation;
+            request.keepAlivePolicy = keepAlivePolicy;
+            if (cancellation.isCancelled())
+                return request;
+            for (const auto& image : images) {
+                if (image.documentHash == documentHash &&
+                    image.generation == turn.generation)
+                    request.images.append(image);
+            }
+            ContextAssembler::fitImagesToBudget(request);
+            return request;
+        }));
+}
+
+void RagDocumentCoordinator::sendGeneration(const QString& turnId,
+                                            const ChatRequest& request) {
+    auto it = m_entries.find(m_currentPath);
+    if (it == m_entries.end() || !it->conversation)
+        return;
+    const auto* current = it->conversation->turn(turnId);
+    if (!current || !isActiveTurn(turnId, current->generation))
+        return;
+    const RagConversationTurn turn = *current;
+    if (request.cancellation.isCancelled()) {
+        it->conversation->setFailure(turnId, RagChatFailure::Timeout,
+                                     QStringLiteral("本轮请求已取消或超时"));
+        it->conversation->setState(turnId, RagTurnState::Failed);
+        clearActiveTurn();
+        persistConversation(m_currentPath);
+        emit answerBusyChanged(false);
+        emit conversationBusyChanged(false);
+        return;
+    }
     auto provider = createChatProvider();
     if (!provider) {
         it->conversation->setState(turnId, RagTurnState::Ready);
@@ -1318,11 +1690,6 @@ void RagDocumentCoordinator::startGeneration(const QString& turnId) {
         emit conversationBusyChanged(false);
         return;
     }
-    const ChatBudget budget;
-    const auto request = ContextAssembler::assembleBudgeted(
-        turn.question, turn.evidence,
-        historyForPrompt(it->conversation->turns(), it->historyEpoch, turnId),
-        budget);
     if (!request.assemblyError.isEmpty()) {
         const RagChatFailure failure =
             request.budgetIssue == ChatBudgetIssue::ContextTooSmall
@@ -1349,6 +1716,11 @@ void RagDocumentCoordinator::startGeneration(const QString& turnId) {
         emit conversationBusyChanged(false);
         return;
     }
+    it->conversation->updateTurn(
+        turnId,
+        [estimated = request.estimatedInputTokens](RagConversationTurn& item) {
+            item.estimatedInputTokens = estimated;
+        });
     auto* task = provider->generate(request, this);
     m_chatTask = task;
     const quint64 chatGeneration = ++m_chatGeneration;
@@ -1368,16 +1740,55 @@ void RagDocumentCoordinator::startGeneration(const QString& turnId) {
                 entry->conversation->appendAnswerDelta(turnId, text);
                 emit answerDelta(text);
             });
-    connect(task, &ChatTask::promptEvaluated, this,
-            [this, turnId, turnGeneration, chatGeneration, path](int tokens) {
+    connect(
+        task, &ChatTask::promptEvaluated, this,
+        [this, turnId, turnGeneration, chatGeneration, path,
+         estimatedInputTokens = request.estimatedInputTokens,
+         mode = request.mode, chatModel = m_settings.chatModel](int tokens) {
+            if (chatGeneration != m_chatGeneration ||
+                !isActiveTurn(turnId, turnGeneration)) {
+                return;
+            }
+            auto entry = m_entries.find(path);
+            if (entry != m_entries.end() && entry->conversation) {
+                entry->conversation->setPromptTokens(turnId, tokens);
+            }
+            // UTF-8 byte estimation is meant to be a conservative upper
+            // bound; exceeding it means the estimate has drifted.
+            if (tokens > 0 && estimatedInputTokens > 0 &&
+                tokens > estimatedInputTokens) {
+                LOG_WARNING(
+                    "RAG: prompt_eval_count {} exceeds estimated input {} "
+                    "(mode={}, model={})",
+                    tokens, estimatedInputTokens, int(mode),
+                    chatModel.toStdString());
+            }
+        });
+    connect(task, &ChatTask::metricsReady, this,
+            [this, turnId, turnGeneration, chatGeneration,
+             path](const RagRequestMetrics& metrics) {
                 if (chatGeneration != m_chatGeneration ||
-                    !isActiveTurn(turnId, turnGeneration)) {
+                    !isActiveTurn(turnId, turnGeneration))
                     return;
-                }
                 auto entry = m_entries.find(path);
-                if (entry != m_entries.end() && entry->conversation) {
-                    entry->conversation->setPromptTokens(turnId, tokens);
-                }
+                if (entry != m_entries.end() && entry->conversation)
+                    entry->conversation->updateTurn(
+                        turnId, [&metrics](RagConversationTurn& item) {
+                            item.metrics = metrics;
+                        });
+            });
+    connect(task, &ChatTask::imageFallback, this,
+            [this, turnId, turnGeneration, chatGeneration,
+             path](const QString& reason) {
+                if (chatGeneration != m_chatGeneration ||
+                    !isActiveTurn(turnId, turnGeneration))
+                    return;
+                auto entry = m_entries.find(path);
+                if (entry != m_entries.end() && entry->conversation)
+                    entry->conversation->updateTurn(
+                        turnId, [&reason](RagConversationTurn& item) {
+                            item.imageFallbackReason = reason;
+                        });
             });
     connect(task, &ChatTask::completed, this,
             [this, task, turnId, turnGeneration, chatGeneration, path,
@@ -1397,6 +1808,13 @@ void RagDocumentCoordinator::startGeneration(const QString& turnId) {
                     text, request.evidence, snapshot.key.contentHash);
                 entry->conversation->setAnswer(turnId, answer.plainText,
                                                answer.text, answer.citations);
+                entry->conversation->updateTurn(
+                    turnId, [&answer](RagConversationTurn& item) {
+                        item.unverifiedAnswer = answer.unverifiedAnswer;
+                        item.totalCitationMarkers = answer.totalCitationMarkers;
+                        item.unknownCitationMarkers =
+                            answer.unknownCitationMarkers;
+                    });
                 entry->conversation->setState(turnId, RagTurnState::Ready);
                 m_validCitations.clear();
                 for (const auto& citation : answer.citations) {
