@@ -134,16 +134,18 @@ void AskPdfIndexDialog::refreshView() {
     const qint64 documentBytes =
         m_stats.current.textBytes + m_stats.current.vectorBytes;
     m_detailsLabel->setText(
-        QStringLiteral("页数：%1  ·  文本块：%2  ·  向量：%3\n"
+        QStringLiteral("页数：%1  ·  文本块：%2  ·  当前身份向量：%3\n"
                        "当前文档占用（文本 + 向量）：%4")
             .arg(pages)
             .arg(chunks)
             .arg(vectors)
             .arg(formatBytes(documentBytes)));
 
-    m_globalLabel->setText(QStringLiteral("文档数：%1  ·  索引文件占用：%2")
-                               .arg(m_stats.documentCount)
-                               .arg(formatBytes(m_stats.databaseBytes)));
+    m_globalLabel->setText(
+        QStringLiteral("文档数：%1  ·  全库已发布向量：%2  ·  索引文件占用：%3")
+            .arg(m_stats.documentCount)
+            .arg(m_stats.cachedVectorCount)
+            .arg(formatBytes(m_stats.databaseBytes)));
 
     const bool indexing = m_snapshot.state == RagIndexState::CheckingCache ||
                           m_snapshot.state == RagIndexState::Extracting ||

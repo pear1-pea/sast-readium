@@ -333,3 +333,10 @@ deploy/
 .env.*.local
 
 build-asan/
+
+# RAG evaluation corpus (downloaded by URL; only manifest and annotations are versioned)
+tests/rag_eval/corpus/
+
+# Python bytecode from evaluation scripts
+__pycache__/
+*.pyc

@@ -9,10 +9,14 @@ constexpr int kMaxCharacters = 200000;
 constexpr int kMaxTurnCharacters = 20000;
 constexpr int kMaxPendingMarkerCharacters = 512;
 
-/** A trailing '[' fragment that can still grow into a citation marker. */
+/** A trailing '[' fragment that can still grow into an internal marker. */
 bool isPartialMarker(const QString& text) {
     return QStringLiteral("[[cite:").startsWith(text) ||
-           QStringLiteral("[cite:").startsWith(text);
+           QStringLiteral("[cite:").startsWith(text) ||
+           QStringLiteral("[chunk_id=").startsWith(text) ||
+           QStringLiteral("[page=").startsWith(text) ||
+           QStringLiteral("[pages=").startsWith(text) ||
+           QStringLiteral("[/chunk]").startsWith(text);
 }
 
 /**
@@ -23,6 +27,7 @@ bool isPartialMarker(const QString& text) {
  * double-bracket form from the prompt and the single-bracket form some models
  * produce are removed; otherwise a model that echoes the literal
  * `[cite:chunk_id]` placeholder would leak it into the visible answer.
+ * Echoed evidence wrappers are also hidden, without creating citations.
  */
 QString filterStreamDelta(QString& pending, const QString& delta) {
     QString buffer = pending + delta;
@@ -38,14 +43,20 @@ QString filterStreamDelta(QString& pending, const QString& delta) {
         visible += buffer.mid(index, open - index);
 
         const QString rest = buffer.mid(open);
+        const bool evidenceHeader =
+            rest.startsWith(QStringLiteral("[chunk_id=")) ||
+            rest.startsWith(QStringLiteral("[page=")) ||
+            rest.startsWith(QStringLiteral("[pages=")) ||
+            rest.startsWith(QStringLiteral("[/chunk]"));
         int markerEnd = -1;
         if (rest.startsWith(QStringLiteral("[[cite:"))) {
             const int close = rest.indexOf(QStringLiteral("]]"), 2);
             if (close >= 0) {
                 markerEnd = open + close + 2;
             }
-        } else if (rest.startsWith(QStringLiteral("[cite:"))) {
-            const int close = rest.indexOf(QLatin1Char(']'), 6);
+        } else if (rest.startsWith(QStringLiteral("[cite:")) ||
+                   evidenceHeader) {
+            const int close = rest.indexOf(QLatin1Char(']'), 1);
             if (close >= 0) {
                 markerEnd = open + close + 1;
             }
@@ -61,6 +72,12 @@ QString filterStreamDelta(QString& pending, const QString& delta) {
             // one) until the next delta.
             pending = rest;
             if (pending.size() > kMaxPendingMarkerCharacters) {
+                if (evidenceHeader) {
+                    // Keep discarding the body without retaining an unbounded
+                    // ID.
+                    pending = rest.left(rest.indexOf('=') + 1);
+                    return visible;
+                }
                 // Malformed or never-closed marker: stop holding the text.
                 visible += pending;
                 pending.clear();

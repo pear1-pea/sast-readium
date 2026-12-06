@@ -22,13 +22,13 @@ private slots:
     void cleanup();
 
     void migrationFromEnvironment();
-    void emptyVersionStaysDisabled();
+    void modelWithoutVersionEnablesEmbedding();
     void emptyModelIsExplicit();
     void savedValuesWin();
     void noChatModelDisablesAnswers();
     void endpointNormalization();
-    void withEmbeddingModelFillsVersion();
-    void chatOnlySaveDoesNotEnableEmbedding();
+    void withEmbeddingModelLeavesLegacyVersion();
+    void chatOnlySaveDoesNotFillVersion();
     void urlsUseConfiguredEndpoint();
     void invalidEndpointIsRejected();
 };
@@ -81,7 +81,7 @@ void TestRagSettings::migrationFromEnvironment() {
     QCOMPARE(reloaded.chatModel, QStringLiteral("llama3"));
 }
 
-void TestRagSettings::emptyVersionStaysDisabled() {
+void TestRagSettings::modelWithoutVersionEnablesEmbedding() {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     const QString path = settingsPath(directory);
@@ -96,7 +96,7 @@ void TestRagSettings::emptyVersionStaysDisabled() {
     }
     QCOMPARE(loaded.embedModel, QStringLiteral("nomic-embed-text"));
     QVERIFY(loaded.embedVersion.isEmpty());
-    QVERIFY(!loaded.embeddingsEnabled());
+    QVERIFY(loaded.embeddingsEnabled());
 
     // An empty version is still an explicit persisted value: if the
     // environment later provides one, it must not silently enable embedding.
@@ -108,7 +108,7 @@ void TestRagSettings::emptyVersionStaysDisabled() {
     QSettings settings(path, QSettings::IniFormat);
     const RagSettings reloaded = RagSettings::load(settings);
     QVERIFY(reloaded.embedVersion.isEmpty());
-    QVERIFY(!reloaded.embeddingsEnabled());
+    QVERIFY(reloaded.embeddingsEnabled());
 }
 
 void TestRagSettings::emptyModelIsExplicit() {
@@ -226,14 +226,14 @@ void TestRagSettings::endpointNormalization() {
     QVERIFY(!ok);
 }
 
-void TestRagSettings::withEmbeddingModelFillsVersion() {
+void TestRagSettings::withEmbeddingModelLeavesLegacyVersion() {
     RagSettings settings;
     RagSettings unchanged = settings.withEmbeddingModel(QString());
     QVERIFY(unchanged.embedVersion.isEmpty());
     QVERIFY(!unchanged.embeddingsEnabled());
 
     RagSettings enabled = settings.withEmbeddingModel(QStringLiteral("nomic"));
-    QCOMPARE(enabled.embedVersion, QStringLiteral("1"));
+    QVERIFY(enabled.embedVersion.isEmpty());
     QVERIFY(enabled.embeddingsEnabled());
 
     settings.embedVersion = QStringLiteral("custom");
@@ -242,7 +242,7 @@ void TestRagSettings::withEmbeddingModelFillsVersion() {
     QCOMPARE(preserved.embedVersion, QStringLiteral("custom"));
 }
 
-void TestRagSettings::chatOnlySaveDoesNotEnableEmbedding() {
+void TestRagSettings::chatOnlySaveDoesNotFillVersion() {
     QTemporaryDir directory;
     QVERIFY(directory.isValid());
     QSettings settings(settingsPath(directory), QSettings::IniFormat);
@@ -251,7 +251,8 @@ void TestRagSettings::chatOnlySaveDoesNotEnableEmbedding() {
     qputenv("READIUM_OLLAMA_EMBED_MODEL", "nomic-embed-text");
     qunsetenv("READIUM_OLLAMA_EMBED_VERSION");
     RagSettings loaded = RagSettings::load(settings);
-    QVERIFY(!loaded.embeddingsEnabled());
+    QVERIFY(loaded.embeddingsEnabled());
+    QVERIFY(loaded.embedVersion.isEmpty());
 
     // Saving unrelated fields must not fill the hidden version.
     loaded.chatModel = QStringLiteral("llama3");
@@ -260,16 +261,17 @@ void TestRagSettings::chatOnlySaveDoesNotEnableEmbedding() {
     QVERIFY(loaded.save(settings));
     RagSettings reloaded = RagSettings::load(settings);
     QVERIFY(reloaded.embedVersion.isEmpty());
-    QVERIFY(!reloaded.embeddingsEnabled());
+    QVERIFY(reloaded.embeddingsEnabled());
     QCOMPARE(reloaded.chatModel, QStringLiteral("llama3"));
 
-    // An explicit model choice enables the hidden version.
+    // The model is the only configuration input; the legacy version stays
+    // empty and is not written back.
     reloaded =
         reloaded.withEmbeddingModel(QStringLiteral("nomic-embed-text:latest"));
     QVERIFY(reloaded.embeddingsEnabled());
-    QCOMPARE(reloaded.embedVersion, QStringLiteral("1"));
+    QVERIFY(reloaded.embedVersion.isEmpty());
     QVERIFY(reloaded.save(settings));
-    QCOMPARE(RagSettings::load(settings).embedVersion, QStringLiteral("1"));
+    QVERIFY(RagSettings::load(settings).embedVersion.isEmpty());
 }
 
 void TestRagSettings::urlsUseConfiguredEndpoint() {

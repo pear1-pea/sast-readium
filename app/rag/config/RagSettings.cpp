@@ -47,15 +47,11 @@ const QString& RagSettings::defaultEndpoint() {
 }
 
 bool RagSettings::embeddingsEnabled() const {
-    return !embedModel.trimmed().isEmpty() && !embedVersion.trimmed().isEmpty();
+    return !embedModel.trimmed().isEmpty();
 }
 
 bool RagSettings::chatEnabled() const {
     return answerEnabled && !chatModel.trimmed().isEmpty();
-}
-
-RagEmbeddingIdentity RagSettings::embeddingIdentity() const {
-    return {embedModel.trimmed(), embedVersion.trimmed()};
 }
 
 QString RagSettings::embedUrl() const {
@@ -141,10 +137,6 @@ bool RagSettings::save(QSettings& settings, QString* error) const {
 RagSettings RagSettings::withEmbeddingModel(const QString& model) const {
     RagSettings values = *this;
     values.embedModel = model.trimmed();
-    if (!values.embedModel.isEmpty() &&
-        values.embedVersion.trimmed().isEmpty()) {
-        values.embedVersion = QStringLiteral("1");
-    }
     return values;
 }
 
@@ -199,9 +191,10 @@ QString RagSettings::normalizedEndpoint(const QString& endpoint, bool* ok) {
 }
 
 bool RagSettings::operator==(const RagSettings& other) const {
+    // embedVersion is a legacy field and no longer describes the embedding
+    // identity; changing only it must not trigger a settings reapply.
     return endpoint == other.endpoint && embedModel == other.embedModel &&
-           embedVersion == other.embedVersion && chatModel == other.chatModel &&
-           answerEnabled == other.answerEnabled;
+           chatModel == other.chatModel && answerEnabled == other.answerEnabled;
 }
 
 }  // namespace Rag

@@ -18,6 +18,7 @@
 #include "model/DocumentModel.h"
 #include "rag/chat/ContextAssembler.h"
 #include "rag/chat/OllamaChatProvider.h"
+#include "rag/embedding/EmbeddingIdentityResolver.h"
 #include "rag/embedding/OllamaEmbeddingProvider.h"
 #include "rag/extract/PdfChunker.h"
 #include "rag/extract/PdfTextExtractor.h"
@@ -35,6 +36,7 @@ struct IndexJobResult {
     RagIndexFailureReason reason = RagIndexFailureReason::None;
     DocumentKey document;
     int chunkCount = 0;
+    QVector<int> limitedTextPages;
     QString error;
 };
 
@@ -52,6 +54,15 @@ bool isIndexingState(RagIndexState state) {
            state == RagIndexState::Extracting ||
            state == RagIndexState::Chunking || state == RagIndexState::Indexing;
 }
+/** The file must still be the snapshot the identity was computed from. */
+bool fileSnapshotMatches(const DocumentKey& document) {
+    if (document.canonicalPath.isEmpty()) {
+        return false;
+    }
+    const QFileInfo info(document.canonicalPath);
+    return info.exists() && info.isFile() && info.size() == document.fileSize &&
+           info.lastModified() == document.modifiedTime;
+}
 
 QThreadPool& embeddingPool() {
     static QThreadPool pool;
@@ -65,17 +76,19 @@ RagDocumentCoordinator::RagDocumentCoordinator(
     DocumentModel* documentModel, QString databasePath, QObject* parent,
     ChatProviderFactory chatProviderFactory,
     EmbeddingProviderFactory embeddingProviderFactory, RagSettings settings,
-    std::shared_ptr<RagConversationStore> conversationStore)
+    std::shared_ptr<RagConversationStore> conversationStore,
+    RagIndexJobHooks indexHooks)
     : QObject(parent),
       m_documentModel(documentModel),
       m_databasePath(databasePath.isEmpty() ? defaultDatabasePath()
                                             : std::move(databasePath)),
-      m_chatProviderFactory(std::move(chatProviderFactory)),
-      m_embeddingProviderFactory(std::move(embeddingProviderFactory)),
-      m_settings(settings.normalized()),
       m_conversationStore(conversationStore
                               ? std::move(conversationStore)
-                              : std::make_shared<InMemoryConversationStore>()) {
+                              : std::make_shared<InMemoryConversationStore>()),
+      m_chatProviderFactory(std::move(chatProviderFactory)),
+      m_embeddingProviderFactory(std::move(embeddingProviderFactory)),
+      m_indexHooks(std::move(indexHooks)),
+      m_settings(settings.normalized()) {
     if (!m_documentModel) {
         return;
     }
@@ -208,15 +221,19 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
     const RagSettings settings = m_settings;
     const bool embeddingsReady =
         snapshot.embeddingState == RagEmbeddingState::Ready &&
-        settings.embeddingsEnabled() &&
-        snapshot.embeddingIdentity == settings.embeddingIdentity();
+        snapshot.embeddingIdentity.isResolved();
+    const RagEmbeddingIdentity expectedIdentity = snapshot.embeddingIdentity;
+    const QString embeddingEndpoint = settings.endpoint;
+    const QString embeddingModel = settings.embedModel;
     const EmbeddingProviderFactory embeddingProviderFactory =
         m_embeddingProviderFactory;
+    const RagIndexJobHooks indexHooks = m_indexHooks;
     watcher->setFuture(
         QtConcurrent::run([databasePath, document = snapshot.key,
                            documentPath = snapshot.filePath, question, limit,
                            queryGeneration, queryCancellation, embeddingsReady,
-                           embeddingProviderFactory, settings]() {
+                           expectedIdentity, embeddingEndpoint, embeddingModel,
+                           embeddingProviderFactory, indexHooks]() {
             QueryJobResult result;
             result.generation = queryGeneration;
             result.documentPath = documentPath;
@@ -242,15 +259,44 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
             const HybridRetriever retriever(databasePath);
             constexpr int kQueryEmbeddingTimeoutMs = 4000;
             std::unique_ptr<EmbeddingProvider> provider;
+            const auto resolveIdentity =
+                indexHooks.resolveEmbedding
+                    ? indexHooks.resolveEmbedding
+                    : [](const QString& serviceEndpoint, const QString& tag,
+                         int timeout, const RagCancellationToken& token,
+                         bool force) {
+                          return EmbeddingIdentityResolver::resolve(
+                              serviceEndpoint, tag, timeout, token, force);
+                      };
+            bool hasPublished = false;
             if (embeddingsReady) {
-                if (embeddingProviderFactory) {
-                    provider = embeddingProviderFactory(
-                        settings.embedModel, settings.embedVersion,
-                        settings.endpoint, kQueryEmbeddingTimeoutMs);
+                RagIndexStore::PublishedVectorInfo published;
+                if (!store.publishedVectorInfo(document, expectedIdentity,
+                                               &published, &result.error)) {
+                    return result;
+                }
+                hasPublished =
+                    published.found && published.chunkCount == chunkCount;
+            }
+            if (hasPublished) {
+                const EmbeddingResolution resolution = resolveIdentity(
+                    embeddingEndpoint, embeddingModel, kQueryEmbeddingTimeoutMs,
+                    queryCancellation, false);
+                if (resolution.success &&
+                    resolution.identity.key() == expectedIdentity.key()) {
+                    if (embeddingProviderFactory) {
+                        provider = embeddingProviderFactory(
+                            resolution.identity, kQueryEmbeddingTimeoutMs);
+                    } else {
+                        provider = std::make_unique<OllamaEmbeddingProvider>(
+                            resolution.identity, kQueryEmbeddingTimeoutMs);
+                    }
                 } else {
-                    provider = std::make_unique<OllamaEmbeddingProvider>(
-                        settings.embedModel, settings.embedVersion,
-                        QUrl(settings.embedUrl()), kQueryEmbeddingTimeoutMs);
+                    LOG_DEBUG(
+                        "RAG: vector query degraded to lexical for {}: {}",
+                        documentPath.toStdString(),
+                        resolution.success ? "embedding identity changed"
+                                           : resolution.error.toStdString());
                 }
             }
             result.evidence = retriever.retrieve(
@@ -258,6 +304,29 @@ void RagDocumentCoordinator::startRetrieval(const QString& turnId,
                 queryCancellation, &result.error);
             if (!result.error.isEmpty()) {
                 return result;
+            }
+            if (provider && !queryCancellation.isCancelled()) {
+                // Re-resolve after the query embedding: if the model changed
+                // while it was running, discard the vector contribution.
+                const EmbeddingResolution after = resolveIdentity(
+                    embeddingEndpoint, embeddingModel, kQueryEmbeddingTimeoutMs,
+                    queryCancellation, true);
+                if (queryCancellation.isCancelled()) {
+                    return result;
+                }
+                if (!after.success ||
+                    after.identity.key() != provider->identity().key()) {
+                    LOG_DEBUG("RAG: discarding vector results for {}: {}",
+                              documentPath.toStdString(),
+                              after.success ? "model changed during query"
+                                            : after.error.toStdString());
+                    result.evidence = retriever.retrieve(
+                        store, document, question, limit, nullptr,
+                        queryCancellation, &result.error);
+                    if (!result.error.isEmpty()) {
+                        return result;
+                    }
+                }
             }
             result.evidence = EvidenceExpander::expand(
                 result.evidence, store, document, {}, &result.error);
@@ -375,9 +444,12 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
     entry.snapshot.filePath = path;
     entry.snapshot.key = {};
     entry.snapshot.key.canonicalPath = path;
-    entry.snapshot.state = RagIndexState::Extracting;
+    // Identity verification comes first: a cache hit must never pay for a
+    // full Poppler extraction.
+    entry.snapshot.state = RagIndexState::CheckingCache;
     entry.snapshot.failureReason = RagIndexFailureReason::None;
     entry.snapshot.chunkCount = 0;
+    entry.snapshot.limitedTextPages.clear();
     entry.snapshot.error.clear();
     if (forceRebuild) {
         ++entry.historyEpoch;
@@ -455,8 +527,12 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
                 }
                 it->snapshot.state = result.state;
                 it->snapshot.failureReason = result.reason;
-                it->snapshot.stageSequence = 4;
+                it->snapshot.stageSequence = 5;
                 it->snapshot.chunkCount = result.chunkCount;
+                it->snapshot.limitedTextPages = result.limitedTextPages;
+                if (result.document.pageCount > 0) {
+                    it->snapshot.totalPages = result.document.pageCount;
+                }
                 it->snapshot.error = result.error;
                 publish(path);
                 if (result.state == RagIndexState::Ready) {
@@ -465,9 +541,10 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             });
 
     const QString databasePath = m_databasePath;
+    const RagIndexJobHooks indexHooks = m_indexHooks;
     const QPointer<RagDocumentCoordinator> guard(this);
     watcher->setFuture(QtConcurrent::run([guard, path, databasePath, context,
-                                          forceRebuild]() {
+                                          forceRebuild, indexHooks]() {
         auto postStage = [guard, path, context](int stageSequence,
                                                 RagIndexState state) {
             if (!guard) {
@@ -487,11 +564,108 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
 
         IndexJobResult result;
         result.context = context;
+
+        const auto identify =
+            indexHooks.identify
+                ? indexHooks.identify
+                : [](const QString& filePath, const RagJobContext& jobContext) {
+                      return PdfTextExtractor::identifyFile(filePath,
+                                                            jobContext);
+                  };
+        const PdfIdentityCheckResult identity = identify(path, context);
+        result.document = identity.document;
+        if (context.isCancelled()) {
+            result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!identity.success) {
+            result.state = RagIndexState::Failed;
+            result.reason = identity.reason;
+            result.error = identity.error;
+            return result;
+        }
+
+        RagIndexStore store;
+        if (!store.open(databasePath, &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        const QString extractorPolicy = PdfTextExtractor::policyId();
+        const QString chunkerPolicy = PdfChunker::policyId();
+        RagIndexStore::CachedDocumentInfo cached;
+        if (!store.cachedDocumentInfo(result.document.contentHash, &cached,
+                                      &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        const bool cacheUsable =
+            !forceRebuild && cached.found &&
+            cached.extractorPolicy == extractorPolicy &&
+            cached.chunkerPolicy == chunkerPolicy && cached.pageCount > 0 &&
+            cached.chunkCount > 0 && cached.ftsChunkCount > 0;
+        if (cacheUsable) {
+            // The hash was verified before the cache query; check once more so
+            // a replacement during the database work is not registered as the
+            // old content.
+            if (!fileSnapshotMatches(identity.document)) {
+                result.state = RagIndexState::Failed;
+                result.reason = RagIndexFailureReason::FileChanged;
+                result.error = QStringLiteral(
+                    "PDF file changed while the cache was being checked");
+                LOG_DEBUG("RAG: file changed during cache check for {}",
+                          path.toStdString());
+                return result;
+            }
+            // The same content may be open through several paths. Retarget the
+            // current path, dropping mappings to older content, so a replaced
+            // file cannot keep its previous version alive.
+            if (!store.retargetDocumentPath(result.document, &result.error,
+                                            &context.cancellation)) {
+                result.state = context.isCancelled() ? RagIndexState::Cancelled
+                                                     : RagIndexState::Failed;
+                if (!context.isCancelled()) {
+                    result.reason = RagIndexFailureReason::Database;
+                }
+                return result;
+            }
+            // Pages and chunk count come from the cached index; extraction and
+            // chunking never ran for this task.
+            result.document.pageCount = cached.pageCount;
+            result.chunkCount = cached.chunkCount;
+            result.limitedTextPages = cached.limitedTextPages;
+            result.state = RagIndexState::Ready;
+            LOG_DEBUG("RAG: index cache hit for {} ({} pages, {} chunks)",
+                      path.toStdString(), result.document.pageCount,
+                      result.chunkCount);
+            return result;
+        }
+
+        LOG_DEBUG("RAG: index cache miss for {}", path.toStdString());
+        // Do not keep a database connection open during the long parse.
+        store.close();
+        postStage(2, RagIndexState::Extracting);
+        const auto extract =
+            indexHooks.extract
+                ? indexHooks.extract
+                : [](const QString& filePath, const RagJobContext& jobContext,
+                     const PdfIdentityCheckResult& verified) {
+                      return PdfTextExtractor::extractFile(filePath, jobContext,
+                                                           verified);
+                  };
         const PdfTextExtractionResult extraction =
-            PdfTextExtractor::extractFile(path, context);
+            extract(path, context, identity);
         result.document = extraction.document;
         if (context.isCancelled()) {
             result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!fileSnapshotMatches(identity.document)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::FileChanged;
+            result.error =
+                QStringLiteral("PDF file changed during text extraction");
             return result;
         }
         if (!extraction.success) {
@@ -506,56 +680,15 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             result.error = QStringLiteral("No extractable text was found");
             return result;
         }
-
-        postStage(1, RagIndexState::CheckingCache);
-        RagIndexStore store;
-        if (!store.open(databasePath, &result.error)) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            return result;
-        }
-        QString checkError;
-        const bool exists =
-            store.containsDocument(result.document, &checkError);
-        if (!checkError.isEmpty()) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            result.error = checkError;
-            return result;
-        }
-        const QString chunkerPolicy = PdfChunker::policyId();
-        const bool policyMatches =
-            exists && store.documentMatchesChunkerPolicy(
-                          result.document, chunkerPolicy, &checkError);
-        if (!checkError.isEmpty()) {
-            result.state = RagIndexState::Failed;
-            result.reason = RagIndexFailureReason::Database;
-            result.error = checkError;
-            return result;
-        }
-        if (!forceRebuild && policyMatches) {
-            // The same content may be open through several paths. Register the
-            // current path so reindexing one file does not evict the shared
-            // content for another tab.
-            if (!store.registerDocumentPath(result.document, &result.error)) {
-                result.state = RagIndexState::Failed;
-                result.reason = RagIndexFailureReason::Database;
-                return result;
+        for (const auto& page : extraction.pages) {
+            // This is a coverage warning, not an OCR or answerability verdict.
+            if (!page.extractionSucceeded ||
+                page.plainText.trimmed().size() < 20) {
+                result.limitedTextPages.append(page.pageIndex);
             }
-            result.chunkCount =
-                store.documentChunkCount(result.document, &result.error);
-            result.state = result.chunkCount > 0 ? RagIndexState::Ready
-                                                 : RagIndexState::Failed;
-            if (result.state == RagIndexState::Failed) {
-                result.reason = RagIndexFailureReason::Database;
-                if (result.error.isEmpty()) {
-                    result.error = QStringLiteral("Index contains no chunks");
-                }
-            }
-            return result;
         }
 
-        postStage(2, RagIndexState::Chunking);
+        postStage(3, RagIndexState::Chunking);
         const QVector<PdfChunk> chunks =
             PdfChunker::chunk(extraction.pages, result.document, context);
         if (context.isCancelled()) {
@@ -569,9 +702,29 @@ void RagDocumentCoordinator::startIndexing(const QString& filePath,
             return result;
         }
 
-        postStage(3, RagIndexState::Indexing);
-        if (!store.replaceDocument(result.document, chunks, chunkerPolicy,
-                                   &result.error, &context.cancellation)) {
+        postStage(4, RagIndexState::Indexing);
+        // Last checkpoint before the transaction: the file and the task must
+        // still be the ones this result was built from.
+        if (context.isCancelled()) {
+            result.state = RagIndexState::Cancelled;
+            return result;
+        }
+        if (!fileSnapshotMatches(identity.document)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::FileChanged;
+            result.error =
+                QStringLiteral("PDF file changed before the index was written");
+            return result;
+        }
+        if (!store.open(databasePath, &result.error)) {
+            result.state = RagIndexState::Failed;
+            result.reason = RagIndexFailureReason::Database;
+            return result;
+        }
+        if (!store.replaceDocument(result.document, chunks, extractorPolicy,
+                                   chunkerPolicy, &result.error,
+                                   &context.cancellation,
+                                   &result.limitedTextPages)) {
             result.state = context.isCancelled() ? RagIndexState::Cancelled
                                                  : RagIndexState::Failed;
             if (!context.isCancelled()) {
@@ -597,7 +750,6 @@ void RagDocumentCoordinator::startEmbedding(const QString& path,
     entry.embeddingCancellation = {};
     const quint64 generation = ++entry.embeddingGeneration;
 
-    const RagEmbeddingIdentity identity = m_settings.embeddingIdentity();
     if (!m_settings.embeddingsEnabled()) {
         entry.snapshot.embeddingState = RagEmbeddingState::Disabled;
         entry.snapshot.embeddingIdentity = {};
@@ -607,9 +759,7 @@ void RagDocumentCoordinator::startEmbedding(const QString& path,
         return;
     }
 
-    // The identity is published together with the state so "Ready" always
-    // describes a concrete (model, version) pair.
-    entry.snapshot.embeddingIdentity = identity;
+    entry.snapshot.embeddingIdentity = {};
     entry.snapshot.embeddingState = RagEmbeddingState::Pending;
     entry.snapshot.embeddedChunkCount = 0;
     entry.snapshot.embeddingError.clear();
@@ -618,10 +768,12 @@ void RagDocumentCoordinator::startEmbedding(const QString& path,
     const QString databasePath = m_databasePath;
     const RagCancellationToken cancel = entry.embeddingCancellation;
     const QString endpoint = m_settings.endpoint;
+    const QString model = m_settings.embedModel;
     const EmbeddingProviderFactory factory = m_embeddingProviderFactory;
+    const RagIndexJobHooks indexHooks = m_indexHooks;
     const QPointer<RagDocumentCoordinator> guard(this);
-    embeddingPool().start([guard, path, generation, document, cancel, identity,
-                           endpoint, databasePath, factory]() {
+    embeddingPool().start([guard, path, generation, document, cancel, endpoint,
+                           model, databasePath, factory, indexHooks]() {
         auto postState = [guard, path, generation](RagEmbeddingState state,
                                                    int embeddedCount,
                                                    const QString& error) {
@@ -637,18 +789,66 @@ void RagDocumentCoordinator::startEmbedding(const QString& path,
                 },
                 Qt::QueuedConnection);
         };
+        auto postIdentity = [guard, path,
+                             generation](const RagEmbeddingIdentity& identity) {
+            if (!guard)
+                return;
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, path, generation, identity]() {
+                    if (guard) {
+                        guard->updateEmbeddingIdentity(path, generation,
+                                                       identity);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        auto abortBuild = [](RagIndexStore& store, const QString& buildId) {
+            if (buildId.isEmpty()) {
+                return;
+            }
+            QString abortError;
+            store.abortVectorBuild(buildId, &abortError);
+        };
 
-        postState(RagEmbeddingState::Running, 0, {});
+        constexpr int kResolveTimeoutMs = 5000;
+        const auto resolveIdentity =
+            indexHooks.resolveEmbedding
+                ? indexHooks.resolveEmbedding
+                : [](const QString& serviceEndpoint, const QString& tag,
+                     int timeout, const RagCancellationToken& token,
+                     bool force) {
+                      return EmbeddingIdentityResolver::resolve(
+                          serviceEndpoint, tag, timeout, token, force);
+                  };
+        const EmbeddingResolution resolution =
+            resolveIdentity(endpoint, model, kResolveTimeoutMs, cancel, false);
+        if (cancel.isCancelled()) {
+            postState(RagEmbeddingState::Cancelled, 0,
+                      QStringLiteral("Embedding cancelled"));
+            return;
+        }
+        if (!resolution.success) {
+            LOG_WARNING("RAG: cannot resolve embedding identity for {}: {}",
+                        model.toStdString(), resolution.error.toStdString());
+            postState(RagEmbeddingState::Failed, 0, resolution.error);
+            return;
+        }
+        RagEmbeddingIdentity identity = resolution.identity;
+        LOG_DEBUG(
+            "RAG: embedding identity resolved for {}: {} rev {} policy {}",
+            model.toStdString(), identity.endpoint.toStdString(),
+            identity.revision.left(12).toStdString(),
+            identity.policy.toStdString());
+        postIdentity(identity);
+
         std::unique_ptr<EmbeddingProvider> provider;
         constexpr int kEmbeddingTimeoutMs = 60000;
         if (factory) {
-            provider = factory(identity.model, identity.version, endpoint,
-                               kEmbeddingTimeoutMs);
+            provider = factory(identity, kEmbeddingTimeoutMs);
         } else {
             provider = std::make_unique<OllamaEmbeddingProvider>(
-                identity.model, identity.version,
-                QUrl(endpoint + QStringLiteral("/api/embed")),
-                kEmbeddingTimeoutMs);
+                identity, kEmbeddingTimeoutMs);
         }
         if (!provider) {
             postState(RagEmbeddingState::Failed, 0,
@@ -659,71 +859,211 @@ void RagDocumentCoordinator::startEmbedding(const QString& path,
         RagIndexStore store;
         QString error;
         if (!store.open(databasePath, &error)) {
+            LOG_WARNING("RAG: embedding store open failed: {}",
+                        error.toStdString());
             postState(RagEmbeddingState::Failed, 0, error);
             return;
         }
 
-        int embeddedCount = store.vectorCount(document, provider->modelId(),
-                                              provider->modelVersion(), &error);
-        if (!error.isEmpty()) {
+        QString statsError;
+        const int totalChunks = store.documentChunkCount(document, &statsError);
+        if (!statsError.isEmpty()) {
+            postState(RagEmbeddingState::Failed, 0, statsError);
+            return;
+        }
+        if (totalChunks == 0) {
+            postState(RagEmbeddingState::Ready, 0, {});
+            return;
+        }
+
+        RagIndexStore::PublishedVectorInfo published;
+        if (!store.publishedVectorInfo(document, identity, &published,
+                                       &statsError)) {
+            postState(RagEmbeddingState::Failed, 0, statsError);
+            return;
+        }
+        if (published.found) {
+            // Validate the published build once. Invalid rows are removed and
+            // an incomplete build is unpublished before we decide to reuse it.
+            const int valid =
+                store.pruneAndCountVectors(document, identity, &statsError);
+            if (!statsError.isEmpty()) {
+                postState(RagEmbeddingState::Failed, 0, statsError);
+                return;
+            }
+            if (valid == totalChunks) {
+                RagIndexStore::PublishedVectorInfo confirmedInfo;
+                if (!store.publishedVectorInfo(document, identity,
+                                               &confirmedInfo, &statsError)) {
+                    postState(RagEmbeddingState::Failed, valid, statsError);
+                    return;
+                }
+                if (confirmedInfo.found &&
+                    confirmedInfo.buildId == published.buildId) {
+                    identity.dimension = confirmedInfo.dimension;
+                    postIdentity(identity);
+                    postState(RagEmbeddingState::Running, valid, {});
+                    const EmbeddingResolution confirmed = resolveIdentity(
+                        endpoint, model, kResolveTimeoutMs, cancel, true);
+                    if (cancel.isCancelled()) {
+                        postState(RagEmbeddingState::Cancelled, valid,
+                                  QStringLiteral("Embedding cancelled"));
+                        return;
+                    }
+                    if (!confirmed.success) {
+                        postState(RagEmbeddingState::Failed, valid,
+                                  QStringLiteral("无法确认模型身份：%1")
+                                      .arg(confirmed.error));
+                        return;
+                    }
+                    if (confirmed.identity.key() != identity.key()) {
+                        postIdentity({});
+                        postState(
+                            RagEmbeddingState::Failed, valid,
+                            QStringLiteral(
+                                "模型在生成期间已更新，需要重新生成向量"));
+                        return;
+                    }
+                    postState(RagEmbeddingState::Ready, valid, {});
+                    return;
+                }
+            }
+            // The old published build was incomplete or invalid. It is
+            // unreadable now; start a new build instead of mutating it.
+        }
+
+        QString buildId;
+        if (!store.beginVectorBuild(document, identity, totalChunks, &buildId,
+                                    &error)) {
             postState(RagEmbeddingState::Failed, 0, error);
             return;
         }
-        postState(RagEmbeddingState::Running, embeddedCount, {});
+        postState(RagEmbeddingState::Running, 0, {});
 
+        int validCount = 0;
         constexpr int batchSize = 8;
         QElapsedTimer progressTimer;
         progressTimer.start();
         qint64 lastProgressMs = 0;
         while (!cancel.isCancelled()) {
-            const auto batch = store.chunksMissingVectors(
-                document, provider->modelId(), provider->modelVersion(),
-                batchSize, &error);
+            const auto batch =
+                store.chunksMissingVectorsForBuild(buildId, batchSize, &error);
             if (!error.isEmpty()) {
-                postState(RagEmbeddingState::Failed, embeddedCount, error);
+                abortBuild(store, buildId);
+                postState(RagEmbeddingState::Failed, validCount, error);
                 return;
             }
             if (batch.isEmpty()) {
-                postState(RagEmbeddingState::Ready, embeddedCount, {});
-                return;
+                break;
             }
-
             QStringList texts;
-            for (const auto& chunk : batch)
+            for (const auto& chunk : batch) {
                 texts.append(chunk.text);
+            }
             const auto vectors = provider->embed(texts, cancel, &error);
             if (cancel.isCancelled()) {
-                postState(RagEmbeddingState::Cancelled, embeddedCount,
+                abortBuild(store, buildId);
+                postState(RagEmbeddingState::Cancelled, validCount,
                           QStringLiteral("Embedding cancelled"));
                 return;
             }
             if (!error.isEmpty() || vectors.size() != batch.size()) {
-                postState(RagEmbeddingState::Failed, embeddedCount,
+                abortBuild(store, buildId);
+                postState(RagEmbeddingState::Failed, validCount,
                           error.isEmpty()
                               ? QStringLiteral("Invalid embedding response")
                               : error);
                 return;
             }
+            if (identity.dimension == 0) {
+                identity.dimension = vectors.first().size();
+                if (identity.dimension <= 0) {
+                    abortBuild(store, buildId);
+                    postState(RagEmbeddingState::Failed, validCount,
+                              QStringLiteral("Empty embedding vector"));
+                    return;
+                }
+                postIdentity(identity);
+            }
+            for (const auto& vector : vectors) {
+                if (vector.size() != identity.dimension) {
+                    abortBuild(store, buildId);
+                    postState(RagEmbeddingState::Failed, validCount,
+                              QStringLiteral("Embedding dimension changed"));
+                    return;
+                }
+            }
             auto indexed = batch;
-            for (int i = 0; i < indexed.size(); ++i)
+            for (int i = 0; i < indexed.size(); ++i) {
                 indexed[i].vector = vectors[i];
-            if (!store.storeVectors(document, provider->modelId(),
-                                    provider->modelVersion(), indexed, cancel,
-                                    &error)) {
+            }
+            if (!store.storeVectorBatch(buildId, indexed, cancel, &error)) {
+                abortBuild(store, buildId);
                 postState(cancel.isCancelled() ? RagEmbeddingState::Cancelled
                                                : RagEmbeddingState::Failed,
-                          embeddedCount, error);
+                          validCount, error);
                 return;
             }
-            embeddedCount += batch.size();
+            validCount += batch.size();
             const qint64 now = progressTimer.elapsed();
             if (now - lastProgressMs >= 100) {
                 lastProgressMs = now;
-                postState(RagEmbeddingState::Running, embeddedCount, {});
+                postState(RagEmbeddingState::Running, validCount, {});
             }
         }
-        postState(RagEmbeddingState::Cancelled, embeddedCount,
-                  QStringLiteral("Embedding cancelled"));
+        if (cancel.isCancelled()) {
+            abortBuild(store, buildId);
+            postState(RagEmbeddingState::Cancelled, validCount,
+                      QStringLiteral("Embedding cancelled"));
+            return;
+        }
+
+        // Final identity confirmation. A changed or unconfirmable identity
+        // aborts the staged build; the previously published build is untouched.
+        const EmbeddingResolution confirmed =
+            resolveIdentity(endpoint, model, kResolveTimeoutMs, cancel, true);
+        if (cancel.isCancelled()) {
+            abortBuild(store, buildId);
+            postState(RagEmbeddingState::Cancelled, validCount,
+                      QStringLiteral("Embedding cancelled"));
+            return;
+        }
+        if (!confirmed.success) {
+            abortBuild(store, buildId);
+            postState(
+                RagEmbeddingState::Failed, validCount,
+                QStringLiteral("无法确认模型身份：%1").arg(confirmed.error));
+            return;
+        }
+        if (confirmed.identity.key() != identity.key()) {
+            abortBuild(store, buildId);
+            postIdentity({});
+            postState(RagEmbeddingState::Failed, validCount,
+                      QStringLiteral("模型在生成期间已更新，需要重新生成向量"));
+            return;
+        }
+
+        if (!store.publishVectorBuild(buildId, cancel, &error)) {
+            abortBuild(store, buildId);
+            postState(cancel.isCancelled() ? RagEmbeddingState::Cancelled
+                                           : RagEmbeddingState::Failed,
+                      validCount, error);
+            return;
+        }
+        RagIndexStore::PublishedVectorInfo publishedInfo;
+        if (!store.publishedVectorInfo(document, identity, &publishedInfo,
+                                       &statsError)) {
+            postState(RagEmbeddingState::Failed, validCount, statsError);
+            return;
+        }
+        if (!publishedInfo.found) {
+            postState(RagEmbeddingState::Failed, validCount,
+                      QStringLiteral("Published vector build is not readable"));
+            return;
+        }
+        identity.dimension = publishedInfo.dimension;
+        postIdentity(identity);
+        postState(RagEmbeddingState::Ready, publishedInfo.chunkCount, {});
     });
 }
 
@@ -736,9 +1076,22 @@ void RagDocumentCoordinator::updateEmbeddingState(const QString& path,
     if (it == m_entries.end() || it->embeddingGeneration != generation) {
         return;
     }
+    LOG_DEBUG("RAG: embedding state {} count={} error={}", int(state),
+              embeddedCount, error.toStdString());
     it->snapshot.embeddingState = state;
     it->snapshot.embeddedChunkCount = embeddedCount;
     it->snapshot.embeddingError = error;
+    publish(path);
+}
+
+void RagDocumentCoordinator::updateEmbeddingIdentity(
+    const QString& path, quint64 generation,
+    const RagEmbeddingIdentity& identity) {
+    auto it = m_entries.find(path);
+    if (it == m_entries.end() || it->embeddingGeneration != generation) {
+        return;
+    }
+    it->snapshot.embeddingIdentity = identity;
     publish(path);
 }
 
@@ -1039,9 +1392,11 @@ void RagDocumentCoordinator::applySettings(const RagSettings& settings) {
         return;
     }
     const RagSettings previous = m_settings;
-    const bool embeddingChanged =
-        next.embeddingIdentity() != previous.embeddingIdentity();
     const bool endpointChanged = next.endpoint != previous.endpoint;
+    // The endpoint is part of the resolved identity on the same level as the
+    // model tag, so moving the service must invalidate vectors.
+    const bool embeddingChanged =
+        next.embedModel != previous.embedModel || endpointChanged;
     const bool chatModelChanged = next.chatModel != previous.chatModel;
     const bool answerToggled = next.answerEnabled != previous.answerEnabled;
     m_settings = next;
@@ -1130,6 +1485,7 @@ void RagDocumentCoordinator::deleteCurrentDocumentIndex() {
     it->snapshot.processedPages = 0;
     it->snapshot.totalPages = 0;
     it->snapshot.chunkCount = 0;
+    it->snapshot.limitedTextPages.clear();
     it->snapshot.error.clear();
     it->snapshot.embeddingState = RagEmbeddingState::Disabled;
     it->snapshot.embeddingIdentity = {};
@@ -1180,7 +1536,9 @@ void RagDocumentCoordinator::deleteCurrentDocumentIndex() {
 
 void RagDocumentCoordinator::requestIndexStats() {
     const QString databasePath = m_databasePath;
-    const DocumentKey key = currentSnapshot().key;
+    const RagDocumentSnapshot snapshot = currentSnapshot();
+    const DocumentKey key = snapshot.key;
+    const RagEmbeddingIdentity embeddingIdentity = snapshot.embeddingIdentity;
     auto* watcher = new QFutureWatcher<RagIndexStats>(this);
     connect(watcher, &QFutureWatcher<RagIndexStats>::finished, this,
             [this, watcher]() {
@@ -1188,21 +1546,43 @@ void RagDocumentCoordinator::requestIndexStats() {
                 watcher->deleteLater();
                 emit indexStatsReady(stats);
             });
-    watcher->setFuture(QtConcurrent::run([databasePath, key]() {
-        RagIndexStats stats;
-        const QFileInfo info(databasePath);
-        stats.databaseBytes = info.exists() ? info.size() : 0;
+    watcher->setFuture(
+        QtConcurrent::run([databasePath, key, embeddingIdentity]() {
+            RagIndexStats stats;
+            const QFileInfo info(databasePath);
+            stats.databaseBytes = info.exists() ? info.size() : 0;
+            RagIndexStore store;
+            QString error;
+            if (!store.open(databasePath, &error)) {
+                return stats;
+            }
+            stats.documentCount = store.documentCount(&error);
+            stats.cachedVectorCount = store.publishedVectorCount(&error);
+            if (!key.contentHash.isEmpty()) {
+                store.documentStats(key, &stats.current, &error);
+                stats.current.vectorCount =
+                    embeddingIdentity.isResolved()
+                        ? store.vectorCount(key, embeddingIdentity, &error)
+                        : 0;
+            }
+            return stats;
+        }));
+}
+
+void RagDocumentCoordinator::cleanupVectorStorage() {
+    const QString databasePath = m_databasePath;
+    QThreadPool::globalInstance()->start([databasePath]() {
         RagIndexStore store;
         QString error;
         if (!store.open(databasePath, &error)) {
-            return stats;
+            LOG_WARNING("RAG: vector cleanup open failed: {}",
+                        error.toStdString());
+            return;
         }
-        stats.documentCount = store.documentCount(&error);
-        if (!key.contentHash.isEmpty()) {
-            store.documentStats(key, &stats.current, &error);
+        if (!store.cleanupVectorBuilds(&error)) {
+            LOG_WARNING("RAG: vector cleanup failed: {}", error.toStdString());
         }
-        return stats;
-    }));
+    });
 }
 
 void RagDocumentCoordinator::clearAllIndexes() {
@@ -1253,6 +1633,7 @@ void RagDocumentCoordinator::clearAllIndexes() {
                     it->snapshot.processedPages = 0;
                     it->snapshot.totalPages = 0;
                     it->snapshot.chunkCount = 0;
+                    it->snapshot.limitedTextPages.clear();
                     it->snapshot.error.clear();
                     it->snapshot.embeddingState = RagEmbeddingState::Disabled;
                     it->snapshot.embeddingIdentity = {};

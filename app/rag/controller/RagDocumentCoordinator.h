@@ -14,11 +14,29 @@
 #include "rag/conversation/RagConversationStore.h"
 #include "rag/domain/RagConversation.h"
 #include "rag/domain/RagTypes.h"
+#include "rag/embedding/EmbeddingIdentityResolver.h"
 #include "rag/embedding/EmbeddingProvider.h"
+#include "rag/extract/PdfTextExtractor.h"
 
 class DocumentModel;
 
 namespace Rag {
+
+/**
+ * Narrow seams for the indexing worker. Production code leaves both empty and
+ * uses PdfTextExtractor directly; tests inject them to count extraction runs
+ * and to create deterministic file-change/cancel checkpoints.
+ */
+struct RagIndexJobHooks {
+    std::function<PdfIdentityCheckResult(const QString&, const RagJobContext&)>
+        identify;
+    std::function<PdfTextExtractionResult(const QString&, const RagJobContext&,
+                                          const PdfIdentityCheckResult&)>
+        extract;
+    std::function<EmbeddingResolution(const QString&, const QString&, int,
+                                      const RagCancellationToken&, bool)>
+        resolveEmbedding;
+};
 
 class RagDocumentCoordinator : public QObject {
     Q_OBJECT
@@ -27,15 +45,15 @@ public:
     using ChatProviderFactory = std::function<std::unique_ptr<ChatProvider>()>;
     using EmbeddingProviderFactory =
         std::function<std::unique_ptr<EmbeddingProvider>(
-            const QString& model, const QString& version,
-            const QString& endpoint, int timeoutMs)>;
+            const RagEmbeddingIdentity& identity, int timeoutMs)>;
 
     explicit RagDocumentCoordinator(
         DocumentModel* documentModel, QString databasePath = {},
         QObject* parent = nullptr, ChatProviderFactory chatProviderFactory = {},
         EmbeddingProviderFactory embeddingProviderFactory = {},
         RagSettings settings = {},
-        std::shared_ptr<RagConversationStore> conversationStore = {});
+        std::shared_ptr<RagConversationStore> conversationStore = {},
+        RagIndexJobHooks indexHooks = {});
     ~RagDocumentCoordinator() override;
 
     RagDocumentSnapshot currentSnapshot() const;
@@ -59,6 +77,8 @@ public slots:
     RagConversationModel* currentConversationModel() const;
     void deleteCurrentDocumentIndex();
     void requestIndexStats();
+    /** Startup maintenance: remove aborted/stale vector builds only. */
+    void cleanupVectorStorage();
 
 signals:
     void currentDocumentStateChanged(const Rag::RagDocumentSnapshot& snapshot);
@@ -108,6 +128,8 @@ private:
     void updateEmbeddingState(const QString& path, quint64 generation,
                               RagEmbeddingState state, int embeddedCount,
                               const QString& error);
+    void updateEmbeddingIdentity(const QString& path, quint64 generation,
+                                 const RagEmbeddingIdentity& identity);
     void abortInFlight();
     void cancelActiveChat();
     void invalidateQueries();
@@ -145,6 +167,7 @@ private:
     QHash<QString, RagEvidence> m_validCitations;
     ChatProviderFactory m_chatProviderFactory;
     EmbeddingProviderFactory m_embeddingProviderFactory;
+    RagIndexJobHooks m_indexHooks;
     RagSettings m_settings;
     bool m_clearing = false;
     bool m_deletingCurrent = false;

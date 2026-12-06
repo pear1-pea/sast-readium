@@ -1,6 +1,7 @@
 #include "PdfTextExtractor.h"
 
 #include <poppler/qt6/poppler-qt6.h>
+#include <poppler/qt6/poppler-version.h>
 
 #include <QCryptographicHash>
 #include <QFile>
@@ -84,7 +85,11 @@ bool updateFileHash(QFile& file, QCryptographicHash& hash,
         }
         hash.addData(block);
     }
-    return !context.isCancelled();
+    if (context.isCancelled()) {
+        return false;
+    }
+    // A read error can set atEnd() while the hash only covers a prefix.
+    return file.error() == QFileDevice::NoError;
 }
 
 void appendTextBox(PdfPageText& pageText, const Poppler::TextBox& box) {
@@ -125,27 +130,32 @@ void appendTextBox(PdfPageText& pageText, const Poppler::TextBox& box) {
 
 }  // namespace
 
-PdfTextExtractionResult PdfTextExtractor::extractFile(
+QString PdfTextExtractor::policyId() {
+    // Parsing output also depends on the Poppler build, so a different version
+    // must not reuse indexes extracted by another one.
+    return QStringLiteral("pdf-text-v2+poppler-%1")
+        .arg(Poppler::Version::string());
+}
+
+PdfIdentityCheckResult PdfTextExtractor::identifyFile(
     const QString& filePath, const RagJobContext& context) {
-    PdfTextExtractionResult result;
+    PdfIdentityCheckResult result;
     if (filePath.isEmpty()) {
         result.reason = RagIndexFailureReason::FileMissing;
         result.error = QStringLiteral("PDF path is empty");
         return result;
     }
 
-    QFileInfo fileInfo(filePath);
-    if (!fileInfo.exists() || !fileInfo.isFile()) {
+    const QFileInfo before(filePath);
+    if (!before.exists() || !before.isFile()) {
         result.reason = RagIndexFailureReason::FileMissing;
         result.error = QStringLiteral("PDF file does not exist");
         return result;
     }
 
-    // Keep the file identity even when parsing fails so the UI can offer a
-    // retry instead of treating the document as missing.
     result.document.canonicalPath = canonicalPathFor(filePath);
-    result.document.fileSize = fileInfo.size();
-    result.document.modifiedTime = fileInfo.lastModified();
+    result.document.fileSize = before.size();
+    result.document.modifiedTime = before.lastModified();
 
     if (context.isCancelled()) {
         result.error = QStringLiteral("Extraction cancelled");
@@ -170,7 +180,64 @@ PdfTextExtractionResult PdfTextExtractor::extractFile(
         return result;
     }
 
+    // A file replaced or appended to while it was being read would produce a
+    // hash that matches no complete version. Reject the task instead.
+    const QFileInfo after(filePath);
+    if (!after.exists() || !after.isFile() ||
+        after.size() != result.document.fileSize ||
+        after.lastModified().toMSecsSinceEpoch() !=
+            result.document.modifiedTime.toMSecsSinceEpoch()) {
+        result.reason = RagIndexFailureReason::FileChanged;
+        result.error =
+            QStringLiteral("PDF file changed while it was being read");
+        return result;
+    }
+
     result.document.contentHash = QString::fromLatin1(hash.result().toHex());
+    result.success = true;
+    return result;
+}
+
+PdfTextExtractionResult PdfTextExtractor::extractFile(
+    const QString& filePath, const RagJobContext& context) {
+    const PdfIdentityCheckResult identity = identifyFile(filePath, context);
+    if (!identity.success) {
+        PdfTextExtractionResult result;
+        result.reason = identity.reason;
+        result.error = identity.error;
+        result.document = identity.document;
+        return result;
+    }
+    return extractFile(filePath, context, identity);
+}
+
+PdfTextExtractionResult PdfTextExtractor::extractFile(
+    const QString& filePath, const RagJobContext& context,
+    const PdfIdentityCheckResult& identity) {
+    PdfTextExtractionResult result;
+    result.document = identity.document;
+    if (!identity.success || result.document.contentHash.isEmpty()) {
+        result.reason = RagIndexFailureReason::Unknown;
+        result.error = QStringLiteral("Document identity is not verified");
+        return result;
+    }
+    if (context.isCancelled()) {
+        result.error = QStringLiteral("Extraction cancelled");
+        return result;
+    }
+
+    const QFileInfo fileInfo(filePath);
+    if (!fileInfo.exists() || !fileInfo.isFile()) {
+        result.reason = RagIndexFailureReason::FileMissing;
+        result.error = QStringLiteral("PDF file does not exist");
+        return result;
+    }
+    if (canonicalPathFor(filePath) != result.document.canonicalPath) {
+        result.reason = RagIndexFailureReason::Unknown;
+        result.error =
+            QStringLiteral("Document identity does not match the file path");
+        return result;
+    }
 
     std::unique_ptr<Poppler::Document> document(
         Poppler::Document::load(filePath));

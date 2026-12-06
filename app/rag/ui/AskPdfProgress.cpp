@@ -28,7 +28,7 @@ AskPdfProgressView askPdfProgressView(const AskPdfProgressInput& input) {
         case RagIndexState::CheckingCache:
             view.visible = true;
             view.indeterminate = true;
-            view.text = QStringLiteral("正在检查索引缓存...");
+            view.text = QStringLiteral("正在校验文件与索引缓存...");
             return view;
         case RagIndexState::Extracting: {
             view.visible = true;
@@ -72,8 +72,8 @@ AskPdfProgressView askPdfProgressView(const AskPdfProgressInput& input) {
             view.visible = true;
             if (input.embeddingState == RagEmbeddingState::Pending) {
                 view.indeterminate = true;
-                view.text =
-                    stagePrefix(4, stages) + QStringLiteral("正在准备向量...");
+                view.text = stagePrefix(4, stages) +
+                            QStringLiteral("正在确认 embedding 模型...");
                 return view;
             }
             if (input.chunkCount > 0) {

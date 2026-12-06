@@ -144,7 +144,6 @@ void AskPdfSettingsDialog::buildUi() {
             &AskPdfSettingsDialog::onEndpointEdited);
     connect(m_embedCombo, &QComboBox::editTextChanged, this, [this]() {
         if (!m_updatingModels) {
-            m_embedModelTouched = true;
             cancelProbes();
             resetStatuses();
         }
@@ -423,6 +422,8 @@ void AskPdfSettingsDialog::saveSettings() {
     next.embedModel = ModelCombo::selectedTag(m_embedCombo);
     next.chatModel = ModelCombo::selectedTag(m_chatCombo);
     next.answerEnabled = m_answerCheck->isChecked();
+    // The hidden version is no longer part of the embedding identity.
+    next.embedVersion.clear();
 
     if (next.answerEnabled && next.chatModel.isEmpty()) {
         QMessageBox::warning(
@@ -430,14 +431,6 @@ void AskPdfSettingsDialog::saveSettings() {
             QStringLiteral("启用 AI 回答前请先选择 Chat 模型。"));
         m_chatCombo->setFocus();
         return;
-    }
-
-    // A migrated user may have a model without a version (embedding disabled
-    // by the old rules). Only an explicit model choice enables the hidden
-    // version, and only for a non-empty model.
-    if (m_embedModelTouched && !next.embedModel.isEmpty() &&
-        next.embedVersion.isEmpty()) {
-        next.embedVersion = QStringLiteral("1");
     }
 
     next = next.normalized();
