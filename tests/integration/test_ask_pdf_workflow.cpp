@@ -209,16 +209,17 @@ void TestAskPdfWorkflow::realPdfStreamCancelRegenerateNavigateAndCopy() {
     QVERIFY(citations);
     QCOMPARE(citations->count(), 1);
     QSignalSpy activated(&coordinator, &RagDocumentCoordinator::citationReady);
+    auto* page = viewer.findChild<PDFPageWidget*>();
+    QVERIFY(page);
+    // The raster is produced on the render thread, so wait for the page
+    // widget to commit a frame rather than sampling QLabel state.
+    QSignalSpy frames(page, &PDFPageWidget::frameCommitted);
     QTest::mouseClick(citations->viewport(), Qt::LeftButton, Qt::NoModifier,
                       citations->visualItemRect(citations->item(0)).center());
     QTRY_COMPARE(activated.count(), 1);
     QCOMPARE(viewer.getCurrentPage(), 1);
-    auto* page = viewer.findChild<PDFPageWidget*>();
-    QVERIFY(page);
-    auto* renderTimer = page->findChild<QTimer*>();
-    QVERIFY(renderTimer);
-    QTRY_VERIFY(!renderTimer->isActive());
-    QVERIFY(!page->pixmap().isNull());
+    QTRY_VERIFY_WITH_TIMEOUT(frames.count() > 0, 5000);
+    QCOMPARE(frames.first().at(0).toInt(), 1);
     answer->selectAll();
     QTest::keyClick(answer, Qt::Key_C, Qt::ControlModifier);
     const QString copied = QGuiApplication::clipboard()->text();
