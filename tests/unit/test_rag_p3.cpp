@@ -270,7 +270,8 @@ private slots:
                         const QByteArray body =
                             "{\"message\":{\"content\":\"ok\"},\"done\":false,"
                             "\"prompt_eval_count\":42}\n"
-                            "{\"message\":{\"content\":\"\"},\"done\":true}\n";
+                            "{\"message\":{\"content\":\"\"},\"done\":true,"
+                            "\"eval_count\":3}\n";
                         socket->write(
                             "HTTP/1.1 200 OK\r\nContent-Type: "
                             "application/x-ndjson\r\nContent-Length: " +
@@ -293,10 +294,15 @@ private slots:
         auto* task = provider.generate(request, this);
         QSignalSpy done(task, &ChatTask::completed);
         QSignalSpy tokens(task, &ChatTask::promptEvaluated);
+        QSignalSpy uploaded(task, &ChatTask::requestUploaded);
+        QSignalSpy answerTokens(task, &ChatTask::answerEvaluated);
         task->start();
         QTRY_COMPARE(done.count(), 1);
+        QCOMPARE(uploaded.count(), 1);
         QCOMPARE(tokens.count(), 1);
         QCOMPARE(tokens.first().first().toInt(), 42);
+        QCOMPARE(answerTokens.count(), 1);
+        QCOMPARE(answerTokens.first().first().toInt(), 3);
 
         const int headerEnd = received.indexOf("\r\n\r\n");
         QVERIFY(headerEnd > 0);
@@ -312,12 +318,93 @@ private slots:
         const auto options = body.value("options").toObject();
         QCOMPARE(options.value("num_ctx").toInt(), 2048);
         QCOMPARE(options.value("num_predict").toInt(), 512);
+        // Product requests leave sampling to the server default.
+        QVERIFY(!options.contains("temperature"));
+        QVERIFY(!options.contains("seed"));
         const auto messages = body.value("messages").toArray();
         QCOMPARE(messages.first().toObject().value("content").toString(),
                  request.systemPrompt);
         QCOMPARE(messages.last().toObject().value("content").toString(),
                  request.question + "\nEvidence:\n" + request.context);
         delete task;
+    }
+
+    void samplingOptionsAreOptional() {
+        const auto fillOptions = [this](OllamaSamplingOptions sampling,
+                                        QJsonObject* options) {
+            QTcpServer server;
+            QVERIFY(server.listen(QHostAddress::LocalHost));
+            QByteArray received;
+            connect(&server, &QTcpServer::newConnection, this, [&]() {
+                auto* socket = server.nextPendingConnection();
+                connect(
+                    socket, &QTcpSocket::readyRead, socket,
+                    [socket, &received]() {
+                        received += socket->readAll();
+                        if (socket->property("sent").toBool())
+                            return;
+                        const int headerEnd = received.indexOf("\r\n\r\n");
+                        if (headerEnd < 0)
+                            return;
+                        int length = 0;
+                        for (const auto& line :
+                             received.left(headerEnd).split('\n')) {
+                            if (line.toLower().startsWith("content-length:"))
+                                length = line.mid(15).trimmed().toInt();
+                        }
+                        if (received.size() < headerEnd + 4 + length)
+                            return;
+                        socket->setProperty("sent", true);
+                        const QByteArray body =
+                            "{\"message\":{\"content\":\"ok\"},"
+                            "\"done\":true}\n";
+                        socket->write(
+                            "HTTP/1.1 200 OK\r\nContent-Type: "
+                            "application/x-ndjson\r\nContent-Length: " +
+                            QByteArray::number(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + body);
+                    });
+            });
+
+            ChatRequest request;
+            request.question = QStringLiteral("question");
+            OllamaChatProvider provider(
+                "fixture",
+                QUrl(QString("http://127.0.0.1:%1/api/chat")
+                         .arg(server.serverPort())),
+                120000, 45000, sampling);
+            auto* task = provider.generate(request, this);
+            QSignalSpy done(task, &ChatTask::completed);
+            task->start();
+            QTRY_COMPARE(done.count(), 1);
+            delete task;
+
+            const int headerEnd = received.indexOf("\r\n\r\n");
+            QVERIFY(headerEnd > 0);
+            int length = 0;
+            for (const auto& line : received.left(headerEnd).split('\n')) {
+                if (line.toLower().startsWith("content-length:"))
+                    length = line.mid(15).trimmed().toInt();
+            }
+            *options =
+                QJsonDocument::fromJson(received.mid(headerEnd + 4, length))
+                    .object()
+                    .value("options")
+                    .toObject();
+        };
+
+        QJsonObject defaults;
+        fillOptions({}, &defaults);
+        QVERIFY(!defaults.contains("temperature"));
+        QVERIFY(!defaults.contains("seed"));
+
+        OllamaSamplingOptions pinned;
+        pinned.temperature = 0.0;
+        pinned.seed = 7;
+        QJsonObject configured;
+        fillOptions(pinned, &configured);
+        QCOMPARE(configured.value("temperature").toDouble(), 0.0);
+        QCOMPARE(configured.value("seed").toInt(), 7);
     }
 
     void chatRejectsRequestOverBudget() {
@@ -327,9 +414,11 @@ private slots:
         auto* task = provider.generate(request, this);
         QSignalSpy failed(task, &ChatTask::failed);
         QSignalSpy done(task, &ChatTask::completed);
+        QSignalSpy uploaded(task, &ChatTask::requestUploaded);
         task->start();
         QCOMPARE(failed.count(), 1);
         QCOMPARE(done.count(), 0);
+        QCOMPARE(uploaded.count(), 0);
         QVERIFY(!failed.first().at(1).toString().isEmpty());
         delete task;
     }

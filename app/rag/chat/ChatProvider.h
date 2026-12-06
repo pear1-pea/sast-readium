@@ -38,8 +38,9 @@ public:
     virtual void cancel() = 0;
 signals:
     void deltaReceived(const QString& text);
-    /** Prompt tokens reported by the service, or 0 when it did not report. */
+    void requestUploaded();
     void promptEvaluated(int tokens);
+    void answerEvaluated(int tokens);
     void completed(const QString& text);
     void failed(Rag::RagChatFailure failure, const QString& error);
     void cancelled();

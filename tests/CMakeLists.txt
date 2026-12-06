@@ -84,13 +84,22 @@ function(create_integration_test TEST_NAME TEST_SOURCE)
     )
     set_target_properties(${TEST_NAME} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests/integration)
-    add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
-    set_tests_properties(${TEST_NAME} PROPERTIES
-        TIMEOUT 120
-        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    if(NOT ARGV2 STREQUAL "NO_REGISTER")
+        add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
+        set_tests_properties(${TEST_NAME} PROPERTIES
+            TIMEOUT 120
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
 endfunction()
 
 # ===== Unit Tests =====
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_render_cache.cpp)
+    create_unit_test(test_pdf_render_cache
+        unit/test_pdf_render_cache.cpp)
+    target_sources(test_pdf_render_cache PRIVATE
+        ../app/ui/viewer/PDFRenderCache.cpp)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_zoom_controller.cpp)
     create_unit_test(test_zoom_controller
         unit/test_zoom_controller.cpp)
@@ -370,6 +379,18 @@ target_sources(test_rag_evidence_baseline PRIVATE
     ../app/rag/chat/ContextAssembler.cpp)
 target_link_libraries(test_rag_evidence_baseline PRIVATE Qt6::Sql)
 
+create_unit_test(test_rag_trace unit/test_rag_trace.cpp)
+target_sources(test_rag_trace PRIVATE
+    ../app/rag/chat/ContextAssembler.cpp
+    ../app/rag/eval/RunTrace.cpp)
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME test_rag_eval_round_trip
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/test_rag_eval_round_trip.py"
+            "$<TARGET_FILE:rag_eval_runner>")
+endif()
+
 create_unit_test(test_ollama_embedding unit/test_ollama_embedding.cpp)
 target_sources(test_ollama_embedding PRIVATE
     ../app/rag/embedding/OllamaEmbeddingProvider.cpp)
@@ -465,6 +486,16 @@ target_sources(test_ask_pdf_workflow PRIVATE
     ../app/rag/ui/AskPdfTurnCard.cpp
     ../app/rag/ui/AskPdfWidget.cpp)
 target_link_libraries(test_ask_pdf_workflow PRIVATE Qt6::Sql)
+
+option(BUILD_RENDERING_BENCHMARKS "Build the optional rendering benchmark" OFF)
+option(READIUM_BENCHMARK_OPTIMIZED "Measure the optimized rendering APIs" ON)
+if(BUILD_RENDERING_BENCHMARKS)
+    create_integration_test(rendering_benchmark
+        benchmarks/rendering_benchmark.cpp NO_REGISTER)
+    if(READIUM_BENCHMARK_OPTIMIZED)
+        target_compile_definitions(rendering_benchmark PRIVATE READIUM_RENDER_OPTIMIZED)
+    endif()
+endif()
 
 # ===== Smoke Test =====
 add_executable(smoke_test smoke_test.cpp)

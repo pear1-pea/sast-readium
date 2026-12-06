@@ -386,6 +386,7 @@ void TestRagEvidenceBaseline::sourceEvidenceSurvivesRechunking() {
             {"runs", runs}});
     }
     const QJsonObject report{
+        {"schema_id", "evidence_baseline_report/v2"},
         {"schema_version", 2},
         {"fixture", "synthetic-policy-v1"},
         {"document_hash", document.contentHash},

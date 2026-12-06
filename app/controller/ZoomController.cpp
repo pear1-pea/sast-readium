@@ -1,7 +1,7 @@
 #include "ZoomController.h"
-#include <qdebug.h>
 #include <QSettings>
 #include <QtGlobal>
+#include <cmath>
 
 ZoomController::ZoomController(QObject* parent) : QObject(parent) {
     m_timer = new QTimer(this);
@@ -12,31 +12,28 @@ ZoomController::ZoomController(QObject* parent) : QObject(parent) {
 }
 
 void ZoomController::setZoom(double factor, ZoomType type) {
-    m_type = type;
+    if (!std::isfinite(factor)) {
+        return;
+    }
     factor = qBound(MIN_ZOOM, factor, MAX_ZOOM);
-
-    if (qAbs(factor - m_factor) < 0.001) {
+    const bool factorChanged = qAbs(factor - m_factor) >= 0.001;
+    if (factorChanged) {
+        m_factor = factor;
+    }
+    if (m_type != type) {
+        m_type = type;
+        emit zoomTypeChanged(m_type);
+    }
+    if (!factorChanged) {
         return;
     }
 
-    // Debounce: small changes while timer is active get coalesced
-    bool shouldDebounce = false;
-    if (type == ZoomType::FixedValue) {
-        double changeMagnitude = qAbs(factor - m_factor);
-        shouldDebounce = (changeMagnitude < 0.15 && m_timer->isActive());
-    }
-
-    if (shouldDebounce) {
-        m_pendingFactor = factor;
-        m_isPending = true;
-        m_timer->start();
-    } else {
-        if (m_timer->isActive()) {
-            m_timer->stop();
-        }
-        m_isPending = false;
-        apply(factor);
-    }
+    // Apply immediately so the view reflects the input, and only debounce the
+    // settled notification used for expensive final rendering.
+    emit zoomChanged(m_factor);
+    m_pendingFactor = factor;
+    m_isPending = true;
+    m_timer->start();
 }
 
 void ZoomController::zoomIn() {
@@ -51,19 +48,10 @@ void ZoomController::setFromPercentage(int percentage) {
     setZoom(percentage / 100.0, ZoomType::FixedValue);
 }
 
-void ZoomController::apply(double factor) {
-    factor = qBound(MIN_ZOOM, factor, MAX_ZOOM);
-    if (factor != m_factor) {
-        m_factor = factor;
-        emit zoomChanged(m_factor);
-    }
-}
-
 void ZoomController::onDebounceTimeout() {
     if (m_isPending) {
-        double factor = m_pendingFactor;
         m_isPending = false;
-        apply(factor);
+        emit zoomSettled(m_pendingFactor);
     }
 }
 
@@ -86,6 +74,10 @@ void ZoomController::loadSettings() {
 
     settings.endGroup();
 
-    m_factor = qBound(MIN_ZOOM, savedZoom, MAX_ZOOM);
-    m_type = static_cast<ZoomType>(savedZoomType);
+    m_factor = std::isfinite(savedZoom) ? qBound(MIN_ZOOM, savedZoom, MAX_ZOOM)
+                                        : DEFAULT_ZOOM;
+    m_type = savedZoomType >= static_cast<int>(ZoomType::FixedValue) &&
+                     savedZoomType <= static_cast<int>(ZoomType::FitPage)
+                 ? static_cast<ZoomType>(savedZoomType)
+                 : ZoomType::FixedValue;
 }

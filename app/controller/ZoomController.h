@@ -26,14 +26,15 @@ public:
 
 signals:
     void zoomChanged(double factor);
+    // Emitted once the user stops changing the zoom; expensive final
+    // rendering should wait for this instead of every intermediate value.
+    void zoomSettled(double factor);
     void zoomTypeChanged(ZoomType type);
 
 private slots:
     void onDebounceTimeout();
 
 private:
-    void apply(double factor);
-
     double m_factor = 1.0;
     ZoomType m_type = ZoomType::FixedValue;
 

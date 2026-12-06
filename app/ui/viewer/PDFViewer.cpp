@@ -10,6 +10,7 @@
 #include <QGraphicsOpacityEffect>
 #include <QGroupBox>
 #include <QMimeData>
+#include <QNativeGestureEvent>
 #include <QPropertyAnimation>
 #include <QRect>
 #include <QScrollBar>
@@ -25,7 +26,9 @@
 #include <QtCore>
 #include <QtGlobal>
 #include <QtWidgets>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <stdexcept>
 #include "../page/PDFPageWidget.h"
@@ -38,6 +41,7 @@
 #include "managers/StyleManager.h"
 #include "model/AnnotationModel.h"
 #include "ui/continuous/PDFContinuousCanvas.h"
+#include "ui/continuous/PDFContinuousCoordinateMapper.h"
 #include "ui/continuous/PDFContinuousImageCache.h"
 #include "ui/continuous/PDFContinuousRenderScheduler.h"
 #include "utils/LoggingMacros.h"
@@ -73,6 +77,14 @@ int normalizeRotation(int rotation) {
 int quantizeLayoutValue(qreal value) { return qRound(value * 1000.0); }
 
 int quantizeZoom(double zoom) { return qRound(zoom * 10000.0); }
+
+std::atomic<quint64> g_nextDocumentToken{0};
+
+QSizeF rotatedPageSizeF(const QSizeF& pageSize, int rotation) {
+    return (rotation == 90 || rotation == 270)
+               ? QSizeF(pageSize.height(), pageSize.width())
+               : pageSize;
+}
 
 // All modes except SinglePage render on the continuous canvas (viewStack
 // index 1); they differ only in PDFContinuousLayoutOptions.
@@ -146,6 +158,14 @@ struct PDFViewer::Private {
     PDFContinuousCanvas* continuousCanvas = nullptr;
     bool isWidgetReady = false;
     QTimer* continuousResizeTimer = nullptr;
+    QTimer* continuousZoomTimer = nullptr;
+    struct ContinuousAnchor {
+        int pageIndex = -1;
+        QPointF originalPoint;
+        QPointF viewportPoint;
+    };
+    std::optional<ContinuousAnchor> pendingZoomAnchor;
+    QVector<QSizeF> originalPageSizes;
     bool continuousLayoutFingerprintValid = false;
     ContinuousLayoutFingerprint continuousLayoutFingerprint;
 
@@ -171,9 +191,17 @@ struct PDFViewer::Private {
     // 文档数据
     std::shared_ptr<Poppler::Document> document;
     QString documentPath;
+    quint64 documentToken = 0;
     int currentPageNumber = 0;
     PDFViewMode currentViewMode = PDFViewMode::SinglePage;
     int currentRotation = 0;
+
+    // 单页缩放与位置锚点
+    bool hasPendingSinglePageAnchor = false;
+    PDFViewerPosition pendingSinglePageAnchor;
+    bool hasZoomAnchor = false;
+    QPointF zoomAnchorPagePoint;
+    QPoint zoomAnchorViewportPosition;
 
     // 缩放控制
     ZoomController* zoomController = nullptr;
@@ -201,6 +229,54 @@ struct PDFViewer::Private {
 
     // 预渲染器
     PDFPrerenderer* prerenderer = nullptr;
+
+    ContinuousAnchor captureContinuousAnchor(
+        const QPointF& viewportPoint) const {
+        ContinuousAnchor anchor;
+        const auto blueprint = continuousCanvas->blueprint();
+        if (!blueprint || blueprint->isEmpty()) {
+            return anchor;
+        }
+        const QPointF offset(
+            continuousScrollArea->horizontalScrollBar()->value(),
+            continuousScrollArea->verticalScrollBar()->value());
+        const QPointF documentPoint =
+            blueprint->viewportToDocument(viewportPoint, offset);
+        const auto hit = blueprint->hitTest(documentPoint);
+        anchor.pageIndex = hit ? hit->pageIndex
+                               : blueprint->currentPageForViewport(
+                                     continuousCanvas->viewportRectInDocument(),
+                                     currentPageNumber);
+        PDFContinuousCoordinateMapper mapper;
+        mapper.setBlueprint(blueprint);
+        anchor.originalPoint = mapper.pageToOriginalTopLeft(
+            anchor.pageIndex,
+            blueprint->documentToPage(anchor.pageIndex, documentPoint));
+        anchor.viewportPoint = viewportPoint;
+        return anchor;
+    }
+
+    void restoreContinuousAnchor(const ContinuousAnchor& anchor) {
+        const auto blueprint = continuousCanvas->blueprint();
+        if (!blueprint || anchor.pageIndex < 0 ||
+            !blueprint->pageGeometry(anchor.pageIndex)) {
+            return;
+        }
+        PDFContinuousCoordinateMapper mapper;
+        mapper.setBlueprint(blueprint);
+        const QPointF offset =
+            blueprint->pageToDocument(
+                anchor.pageIndex, mapper.originalTopLeftToPage(
+                                      anchor.pageIndex, anchor.originalPoint)) -
+            anchor.viewportPoint;
+        auto* horizontalBar = continuousScrollArea->horizontalScrollBar();
+        auto* verticalBar = continuousScrollArea->verticalScrollBar();
+        horizontalBar->setValue(qBound(horizontalBar->minimum(),
+                                       qRound(offset.x()),
+                                       horizontalBar->maximum()));
+        verticalBar->setValue(qBound(verticalBar->minimum(), qRound(offset.y()),
+                                     verticalBar->maximum()));
+    }
 
     PDFContinuousLayoutOptions continuousLayoutOptions() const {
         PDFContinuousLayoutOptions options;
@@ -303,6 +379,9 @@ PDFViewer::PDFViewer(QWidget* parent, bool enableStyling)
     d->continuousResizeTimer = new QTimer(this);
     d->continuousResizeTimer->setSingleShot(true);
     d->continuousResizeTimer->setInterval(0);
+    d->continuousZoomTimer = new QTimer(this);
+    d->continuousZoomTimer->setSingleShot(true);
+    d->continuousZoomTimer->setInterval(16);
 
     // 初始化动画效果
     d->opacityEffect = new QGraphicsOpacityEffect(this);
@@ -316,7 +395,16 @@ PDFViewer::PDFViewer(QWidget* parent, bool enableStyling)
     loadZoomSettings();
 }
 
-PDFViewer::~PDFViewer() = default;
+PDFViewer::~PDFViewer() {
+    d->continuousCanvas->removeEventFilter(this);
+    d->continuousScrollArea->viewport()->removeEventFilter(this);
+    d->continuousScrollArea->removeEventFilter(this);
+    d->continuousZoomTimer->stop();
+    d->continuousResizeTimer->stop();
+    d->continuousCanvas->setRenderingEnabled(false);
+    d->continuousCanvas->setRenderScheduler(nullptr);
+    d->continuousCanvas->setImageCache(nullptr);
+}
 
 void PDFViewer::dragEnterEvent(QDragEnterEvent* event) {
     if (!pdfPathsFromMimeData(event->mimeData()).isEmpty()) {
@@ -369,8 +457,12 @@ void PDFViewer::setupViewModes() {
     d->singlePageWidget = new PDFPageWidget(d->singlePageScrollArea);
     d->singlePageWidget->setRenderCache(&d->m_renderCache);  // 设置缓存
     d->singlePageScrollArea->setWidget(d->singlePageWidget);
-    d->singlePageScrollArea->setWidgetResizable(true);
+    // The widget owns its exact logical page size, so the scroll area must not
+    // stretch it to fill the viewport.
+    d->singlePageScrollArea->setWidgetResizable(false);
     d->singlePageScrollArea->setAlignment(Qt::AlignCenter);
+    d->singlePageScrollArea->installEventFilter(this);
+    d->singlePageScrollArea->viewport()->installEventFilter(this);
 
     // 应用样式
     if (d->m_enableStyling) {
@@ -387,6 +479,7 @@ void PDFViewer::setupViewModes() {
         new PDFContinuousCanvas(d->continuousScrollArea->viewport());
     d->continuousCanvas->setImageCache(&d->continuousImageCache);
     d->continuousCanvas->setRenderScheduler(d->continuousRenderScheduler);
+    d->continuousCanvas->setRenderingEnabled(false);
     d->continuousCanvas->setGeometry(
         d->continuousScrollArea->viewport()->rect());
     d->continuousCanvas->show();
@@ -404,6 +497,7 @@ void PDFViewer::setupViewModes() {
     // 为连续滚动区域安装事件过滤器以处理Ctrl+滚轮缩放
     d->continuousScrollArea->installEventFilter(this);
     d->continuousScrollArea->viewport()->installEventFilter(this);
+    d->continuousCanvas->installEventFilter(this);
 
     // 默认显示单页视图
     d->viewStack->setCurrentIndex(0);
@@ -432,22 +526,56 @@ void PDFViewer::setupConnections() {
     }
 
     // 缩放信号 — ZoomController 触发后应用到控件
-    connect(d->zoomController, &ZoomController::zoomChanged, this,
-            [this](double factor) {
-                if (d->currentViewMode == PDFViewMode::SinglePage) {
-                    d->singlePageWidget->blockSignals(true);
-                    d->singlePageWidget->setScaleFactor(factor);
-                    d->singlePageWidget->blockSignals(false);
-                } else {
-                    updateContinuousView("zoom");
+    connect(
+        d->zoomController, &ZoomController::zoomChanged, this,
+        [this](double factor) {
+            if (d->currentViewMode == PDFViewMode::SinglePage) {
+                const bool hasAnchor = d->hasZoomAnchor;
+                QPointF anchorPagePoint = d->zoomAnchorPagePoint;
+                QPoint anchorViewportPosition = d->zoomAnchorViewportPosition;
+                if (!hasAnchor && d->singlePageWidget) {
+                    const QPoint viewportCenter =
+                        d->singlePageScrollArea->viewport()->rect().center();
+                    const QPoint widgetPoint = d->singlePageWidget->mapFrom(
+                        d->singlePageScrollArea->viewport(), viewportCenter);
+                    anchorPagePoint =
+                        d->singlePageWidget->pagePointAtWidgetPoint(
+                            widgetPoint);
+                    anchorViewportPosition = viewportCenter;
                 }
-                d->zoomController->saveSettings();
-                emit zoomChanged(factor);
-            });
+                d->hasZoomAnchor = false;
+
+                d->singlePageWidget->blockSignals(true);
+                d->singlePageWidget->setScaleFactor(factor);
+                d->singlePageWidget->blockSignals(false);
+
+                if (!anchorPagePoint.isNull()) {
+                    applySinglePageAnchor(anchorPagePoint,
+                                          anchorViewportPosition);
+                }
+            } else if (d->document) {
+                d->continuousCanvas->beginZoomInteraction();
+                if (!d->pendingZoomAnchor) {
+                    d->pendingZoomAnchor = d->captureContinuousAnchor(
+                        QRectF(d->continuousScrollArea->viewport()->rect())
+                            .center());
+                }
+                if (!d->continuousZoomTimer->isActive()) {
+                    d->continuousZoomTimer->start();
+                }
+            }
+            emit zoomChanged(factor);
+        });
+    connect(d->zoomController, &ZoomController::zoomSettled, this,
+            [this](double) { d->zoomController->saveSettings(); });
     connect(d->scrollTimer, &QTimer::timeout, this,
             &PDFViewer::onScrollChanged);
     connect(d->continuousResizeTimer, &QTimer::timeout, this,
             &PDFViewer::handleContinuousResize);
+    connect(d->continuousZoomTimer, &QTimer::timeout, this,
+            [this]() { updateContinuousView("zoom"); });
+    connect(d->zoomController, &ZoomController::zoomTypeChanged, this,
+            [this](ZoomType) { d->zoomController->saveSettings(); });
 
     connect(d->continuousScrollArea->verticalScrollBar(),
             &QScrollBar::valueChanged, this, [this](int value) {
@@ -604,6 +732,30 @@ void PDFViewer::setupConnections() {
     connect(d->singlePageWidget, &PDFPageWidget::scaleChanged, this,
             &PDFViewer::onScaleChanged);
 
+    connect(d->singlePageWidget, &PDFPageWidget::zoomAnchorRequested, this,
+            [this](const QPointF& pagePoint, const QPoint& viewportPosition) {
+                d->hasZoomAnchor = true;
+                d->zoomAnchorPagePoint = pagePoint;
+                d->zoomAnchorViewportPosition = viewportPosition;
+            });
+
+    connect(d->singlePageWidget, &PDFPageWidget::frameCommitted, this,
+            [this](int pageIndex) {
+                applyPendingSinglePageAnchor();
+                if (pageIndex == d->currentPageNumber) {
+                    updateSearchHighlightsForCurrentPage();
+                }
+                if (isFitZoomType()) {
+                    applyFitZoom();
+                }
+            });
+
+    connect(d->singlePageWidget, &PDFPageWidget::renderFailed, this,
+            [](int pageIndex, const QString& error) {
+                LOG_WARNING("[single-page] render failed page={} error={}",
+                            pageIndex, error.toStdString());
+            });
+
     // 监听 StyleManager 的样式表应用信号，确保在主题样式表应用后再更新组件
     connect(&StyleManager::instance(), &StyleManager::styleSheetApplied, this,
             [this]() { updateThemeUI(); });
@@ -660,6 +812,11 @@ void PDFViewer::setupShortcuts() {
 
 void PDFViewer::setDocument(std::shared_ptr<Poppler::Document> doc,
                             const QString& filePath) {
+    d->continuousZoomTimer->stop();
+    d->continuousResizeTimer->stop();
+    d->pendingZoomAnchor.reset();
+    d->originalPageSizes.clear();
+    d->continuousCanvas->setRenderingEnabled(false);
     try {
         // 清理旧文档
         if (d->document) {
@@ -718,19 +875,26 @@ void PDFViewer::setDocument(std::shared_ptr<Poppler::Document> doc,
                                                                 numPages);
             }
 
+            d->documentToken = ++g_nextDocumentToken;
+            d->singlePageWidget->setDocumentSource(d->documentPath,
+                                                   d->documentToken);
+
             updatePageDisplay();
 
             // 如果是连续模式，创建所有页面
             if (isContinuousMode(d->currentViewMode)) {
                 d->continuousLayoutFingerprintValid = false;
                 createContinuousPages("document");
+                d->continuousCanvas->setRenderingEnabled(true);
             }
 
             setMessage(QString("文档加载成功，共 %1 页").arg(numPages));
 
         } else {
             d->documentPath.clear();
-            d->singlePageWidget->setPage(nullptr);
+            d->documentToken = ++g_nextDocumentToken;
+            d->singlePageWidget->setDocumentSource(QString(), d->documentToken);
+            d->singlePageWidget->setPage(std::unique_ptr<Poppler::Page>());
             d->continuousImageCache.clear();
             if (d->continuousRenderScheduler) {
                 d->continuousRenderScheduler->clearDocumentSource();
@@ -756,8 +920,13 @@ void PDFViewer::setDocument(std::shared_ptr<Poppler::Document> doc,
     } catch (const std::exception& e) {
         // 文档加载失败，清理状态
         d->document = nullptr;
+        d->originalPageSizes.clear();
+        d->continuousLayoutFingerprintValid = false;
+        d->continuousCanvas->setRenderingEnabled(false);
         d->documentPath.clear();
-        d->singlePageWidget->setPage(nullptr);
+        d->documentToken = ++g_nextDocumentToken;
+        d->singlePageWidget->setDocumentSource(QString(), d->documentToken);
+        d->singlePageWidget->setPage(std::unique_ptr<Poppler::Page>());
         d->continuousImageCache.clear();
         if (d->continuousRenderScheduler) {
             d->continuousRenderScheduler->clearDocumentSource();
@@ -875,9 +1044,16 @@ bool PDFViewer::goToPageWithValidation(int pageNumber, bool showMessage) {
         return false;
     }
 
+    if (d->continuousZoomTimer->isActive()) {
+        updateContinuousView("navigation");
+    }
     d->currentPageNumber = pageNumber;
 
     updatePageDisplay();
+
+    if (d->currentViewMode == PDFViewMode::SinglePage && isFitZoomType()) {
+        applyFitZoom();
+    }
 
     // Update search highlights for the new page
     updateSearchHighlightsForCurrentPage();
@@ -892,14 +1068,26 @@ bool PDFViewer::goToPageWithValidation(int pageNumber, bool showMessage) {
 }
 
 PDFViewerPosition PDFViewer::captureViewport() const {
+    if (d->continuousZoomTimer->isActive()) {
+        const_cast<PDFViewer*>(this)->updateContinuousView("capture");
+    }
     PDFViewerPosition position;
     position.page = d->currentPageNumber;
     position.mode = getViewMode();
     position.zoom = d->zoomController ? d->zoomController->currentZoom() : 1.0;
+    position.rotation = d->currentRotation;
     if (getViewMode() == PDFViewMode::ContinuousScroll &&
         d->continuousScrollArea) {
         position.offsetY =
             d->continuousScrollArea->verticalScrollBar()->value();
+    } else if (getViewMode() == PDFViewMode::SinglePage &&
+               d->singlePageWidget && d->singlePageWidget->isFrameReady()) {
+        const QPoint viewportCenter =
+            d->singlePageScrollArea->viewport()->rect().center();
+        const QPoint widgetPoint = d->singlePageWidget->mapFrom(
+            d->singlePageScrollArea->viewport(), viewportCenter);
+        position.pagePoint =
+            d->singlePageWidget->pagePointAtWidgetPoint(widgetPoint);
     }
     return position;
 }
@@ -909,14 +1097,26 @@ void PDFViewer::restoreViewport(const PDFViewerPosition& position) {
         qAbs(d->zoomController->currentZoom() - position.zoom) > 0.001) {
         setZoom(position.zoom);
     }
+    if (getViewMode() == PDFViewMode::SinglePage &&
+        !position.pagePoint.isNull()) {
+        d->pendingSinglePageAnchor = position;
+        d->hasPendingSinglePageAnchor = true;
+    }
+    if (d->continuousZoomTimer->isActive()) {
+        updateContinuousView("restore");
+    }
     goToPage(position.page);
+    if (getViewMode() == PDFViewMode::SinglePage) {
+        applyPendingSinglePageAnchor();
+    }
     if (getViewMode() == position.mode &&
         getViewMode() == PDFViewMode::ContinuousScroll &&
         d->continuousScrollArea) {
         d->continuousScrollArea->verticalScrollBar()->setValue(
             int(position.offsetY));
         if (d->continuousCanvas) {
-            d->continuousCanvas->setContentOffsetY(position.offsetY);
+            d->continuousCanvas->setContentOffsetY(
+                d->continuousScrollArea->verticalScrollBar()->value());
         }
     }
 }
@@ -950,48 +1150,21 @@ void PDFViewer::zoomIn() { d->zoomController->zoomIn(); }
 void PDFViewer::zoomOut() { d->zoomController->zoomOut(); }
 
 void PDFViewer::zoomToFit() {
-    if (!d->document)
+    if (!d->document) {
         return;
-
-    // 获取当前视图的viewport大小
-    QAbstractScrollArea* currentScrollArea =
-        (d->currentViewMode == PDFViewMode::SinglePage)
-            ? d->singlePageScrollArea
-            : d->continuousScrollArea;
-    QSize viewportSize = currentScrollArea->viewport()->size();
-
-    if (d->document->numPages() > 0) {
-        std::unique_ptr<Poppler::Page> page(
-            d->document->page(d->currentPageNumber));
-        if (page) {
-            QSizeF pageSize = page->pageSizeF();
-            double scaleX = viewportSize.width() / pageSize.width();
-            double scaleY = viewportSize.height() / pageSize.height();
-            d->zoomController->setZoom(qMin(scaleX, scaleY) * 0.9,
-                                       ZoomType::FitPage);
-        }
     }
+    d->zoomController->setZoom(d->zoomController->currentZoom(),
+                               ZoomType::FitPage);
+    applyFitZoom();
 }
 
 void PDFViewer::zoomToWidth() {
-    if (!d->document)
+    if (!d->document) {
         return;
-
-    QAbstractScrollArea* currentScrollArea =
-        (d->currentViewMode == PDFViewMode::SinglePage)
-            ? d->singlePageScrollArea
-            : d->continuousScrollArea;
-    QSize viewportSize = currentScrollArea->viewport()->size();
-
-    if (d->document->numPages() > 0) {
-        std::unique_ptr<Poppler::Page> page(
-            d->document->page(d->currentPageNumber));
-        if (page) {
-            QSizeF pageSize = page->pageSizeF();
-            double scale = viewportSize.width() / pageSize.width();
-            d->zoomController->setZoom(scale * 0.95, ZoomType::FitWidth);
-        }
     }
+    d->zoomController->setZoom(d->zoomController->currentZoom(),
+                               ZoomType::FitWidth);
+    applyFitZoom();
 }
 
 void PDFViewer::setZoom(double factor) { d->zoomController->setZoom(factor); }
@@ -1014,8 +1187,9 @@ void PDFViewer::updatePageDisplay() {
     if (!d->document || d->currentPageNumber < 0 ||
         d->currentPageNumber >= d->document->numPages()) {
         if (d->currentViewMode == PDFViewMode::SinglePage) {
-            d->singlePageWidget->setPage(
-                nullptr, d->zoomController->currentZoom(), d->currentRotation);
+            d->singlePageWidget->setPage(std::unique_ptr<Poppler::Page>(),
+                                         d->zoomController->currentZoom(),
+                                         d->currentRotation);
         }
         return;
     }
@@ -1032,7 +1206,7 @@ void PDFViewer::updatePageDisplay() {
         std::unique_ptr<Poppler::Page> page(
             d->document->page(d->currentPageNumber));
         if (page) {
-            d->singlePageWidget->setPage(page.release(),
+            d->singlePageWidget->setPage(std::move(page),
                                          d->zoomController->currentZoom(),
                                          d->currentRotation);
         }
@@ -1051,23 +1225,16 @@ void PDFViewer::updateContinuousView(const char* reason) {
         return;
     }
 
-    const auto oldBlueprint = d->continuousCanvas->blueprint();
-    const PDFViewportAnchor anchor =
-        oldBlueprint ? oldBlueprint->captureAnchor(
-                           d->continuousCanvas->viewportRectInDocument(),
-                           d->currentPageNumber)
-                     : PDFViewportAnchor{};
+    d->continuousZoomTimer->stop();
+    const auto anchor =
+        d->pendingZoomAnchor.value_or(d->captureContinuousAnchor(
+            QRectF(d->continuousScrollArea->viewport()->rect()).center()));
+    d->pendingZoomAnchor.reset();
     rebuildContinuousCanvasBlueprint(reason);
-    const auto newBlueprint = d->continuousCanvas->blueprint();
-    if (newBlueprint && anchor.pageIndex >= 0) {
-        d->continuousScrollArea->verticalScrollBar()->setValue(
-            qRound(newBlueprint->restoreAnchorOffset(
-                anchor, d->continuousScrollArea->viewport()->height())));
-    }
+    d->restoreContinuousAnchor(anchor);
 }
 
 void PDFViewer::onScaleChanged(double scale) {
-    // 用户交互缩放通过 ZoomController 处理（去重、防抖、信号）
     d->zoomController->setZoom(scale);
 }
 
@@ -1079,6 +1246,7 @@ void PDFViewer::setViewMode(PDFViewMode mode) {
     // 保存当前状态
     int savedPageNumber = d->currentPageNumber;
     int savedRotation = d->currentRotation;
+    const PDFViewerPosition savedViewport = captureViewport();
 
     PDFViewMode oldMode = d->currentViewMode;
     d->currentViewMode = mode;
@@ -1106,6 +1274,14 @@ void PDFViewer::setViewMode(PDFViewMode mode) {
             d->currentRotation = savedRotation;
             switchToSinglePageMode();
             updatePageDisplay();
+            if (isFitZoomType()) {
+                applyFitZoom();
+            }
+            if (!savedViewport.pagePoint.isNull()) {
+                d->pendingSinglePageAnchor = savedViewport;
+                d->hasPendingSinglePageAnchor = true;
+                applyPendingSinglePageAnchor();
+            }
         } else {
             d->currentPageNumber = savedPageNumber;
             d->currentRotation = savedRotation;
@@ -1167,6 +1343,10 @@ void PDFViewer::setViewMode(PDFViewMode mode) {
 }
 
 void PDFViewer::switchToSinglePageMode() {
+    d->continuousCanvas->setRenderingEnabled(false);
+    d->continuousZoomTimer->stop();
+    d->continuousResizeTimer->stop();
+    d->pendingZoomAnchor.reset();
     d->isWidgetReady = false;
     d->scrollTimer->stop();
     d->visiblePageStart = -1;
@@ -1175,6 +1355,10 @@ void PDFViewer::switchToSinglePageMode() {
 }
 
 void PDFViewer::switchToContinuousMode() {
+    d->continuousCanvas->setRenderingEnabled(false);
+    d->continuousZoomTimer->stop();
+    d->continuousResizeTimer->stop();
+    d->pendingZoomAnchor.reset();
     d->isWidgetReady = false;
     d->scrollTimer->stop();
     d->visiblePageStart = -1;
@@ -1182,6 +1366,7 @@ void PDFViewer::switchToContinuousMode() {
     d->viewStack->setCurrentIndex(1);
     if (d->document) {
         createContinuousPages("switch");
+        d->continuousCanvas->setRenderingEnabled(true);
     }
 }
 
@@ -1209,15 +1394,17 @@ void PDFViewer::rebuildContinuousCanvasBlueprint(const char* reason) {
         return;
     }
 
-    QVector<QSizeF> pageSizes;
-    pageSizes.reserve(d->document->numPages());
-    for (int i = 0; i < d->document->numPages(); ++i) {
-        std::unique_ptr<Poppler::Page> page(d->document->page(i));
-        pageSizes.push_back(page ? page->pageSizeF() : QSizeF(100, 140));
+    if (d->originalPageSizes.isEmpty()) {
+        d->originalPageSizes.reserve(d->document->numPages());
+        for (int i = 0; i < d->document->numPages(); ++i) {
+            std::unique_ptr<Poppler::Page> page(d->document->page(i));
+            d->originalPageSizes.push_back(page ? page->pageSizeF()
+                                                : QSizeF(100, 140));
+        }
     }
 
     auto blueprint = std::make_shared<PDFContinuousBlueprint>();
-    blueprint->rebuild(pageSizes, options);
+    blueprint->rebuild(d->originalPageSizes, options);
     d->continuousCanvas->setBlueprint(blueprint);
     d->continuousLayoutFingerprint = fingerprint;
     d->continuousLayoutFingerprintValid = true;
@@ -1248,7 +1435,7 @@ void PDFViewer::handleContinuousResize() {
         return;
     }
 
-    rebuildContinuousCanvasBlueprint("resize");
+    updateContinuousView("resize");
 }
 
 void PDFViewer::updateContinuousCanvasGeometry() {
@@ -1395,24 +1582,119 @@ void PDFViewer::setZoomWithType(double factor, ZoomType type) {
 }
 
 void PDFViewer::zoomToHeight() {
-    if (!d->document)
+    if (!d->document) {
         return;
-
-    QAbstractScrollArea* currentScrollArea =
-        (d->currentViewMode == PDFViewMode::SinglePage)
-            ? d->singlePageScrollArea
-            : d->continuousScrollArea;
-    QSize viewportSize = currentScrollArea->viewport()->size();
-
-    if (d->document->numPages() > 0) {
-        std::unique_ptr<Poppler::Page> page(
-            d->document->page(d->currentPageNumber));
-        if (page) {
-            QSizeF pageSize = page->pageSizeF();
-            double scale = viewportSize.height() / pageSize.height();
-            d->zoomController->setZoom(scale * 0.95, ZoomType::FitHeight);
-        }
     }
+    d->zoomController->setZoom(d->zoomController->currentZoom(),
+                               ZoomType::FitHeight);
+    applyFitZoom();
+}
+
+bool PDFViewer::isFitZoomType() const {
+    const ZoomType type = d->zoomController->zoomType();
+    return type == ZoomType::FitPage || type == ZoomType::FitWidth ||
+           type == ZoomType::FitHeight;
+}
+
+void PDFViewer::applyFitZoom() {
+    if (!d->document) {
+        return;
+    }
+    const ZoomType type = d->zoomController->zoomType();
+    if (type != ZoomType::FitPage && type != ZoomType::FitWidth &&
+        type != ZoomType::FitHeight) {
+        return;
+    }
+
+    QAbstractScrollArea* area = (d->currentViewMode == PDFViewMode::SinglePage)
+                                    ? d->singlePageScrollArea
+                                    : d->continuousScrollArea;
+    if (!area || !area->viewport()) {
+        return;
+    }
+    const QSize viewportSize = area->viewport()->size();
+    if (viewportSize.width() <= 0 || viewportSize.height() <= 0) {
+        return;
+    }
+
+    std::unique_ptr<Poppler::Page> page(
+        d->document->page(d->currentPageNumber));
+    if (!page) {
+        return;
+    }
+    const QSizeF pageSize =
+        rotatedPageSizeF(page->pageSizeF(), d->currentRotation);
+    if (pageSize.width() <= 0 || pageSize.height() <= 0) {
+        return;
+    }
+
+    constexpr double kFitMargin = 0.98;
+    const int scrollBarExtent =
+        area->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, area);
+    double scale = 1.0;
+    switch (type) {
+        case ZoomType::FitPage:
+            scale = qMin(viewportSize.width() / pageSize.width(),
+                         viewportSize.height() / pageSize.height()) *
+                    kFitMargin;
+            break;
+        case ZoomType::FitWidth:
+            scale = viewportSize.width() / pageSize.width() * kFitMargin;
+            // The fitted page is usually taller than the viewport, so the
+            // vertical bar will appear. Reserve its extent up front; otherwise
+            // the bar toggles the viewport width and the fit value oscillates.
+            if (pageSize.height() * scale > viewportSize.height() &&
+                viewportSize.width() > scrollBarExtent) {
+                scale = (viewportSize.width() - scrollBarExtent) /
+                        pageSize.width() * kFitMargin;
+            }
+            break;
+        case ZoomType::FitHeight:
+            scale = viewportSize.height() / pageSize.height() * kFitMargin;
+            if (pageSize.width() * scale > viewportSize.width() &&
+                viewportSize.height() > scrollBarExtent) {
+                scale = (viewportSize.height() - scrollBarExtent) /
+                        pageSize.height() * kFitMargin;
+            }
+            break;
+        default:
+            return;
+    }
+    d->zoomController->setZoom(scale, type);
+}
+
+void PDFViewer::applySinglePageAnchor(const QPointF& pagePoint,
+                                      const QPoint& viewportPosition) {
+    if (!d->singlePageWidget || d->currentViewMode != PDFViewMode::SinglePage) {
+        return;
+    }
+    QTimer::singleShot(0, this, [this, pagePoint, viewportPosition]() {
+        if (!d->document || d->currentViewMode != PDFViewMode::SinglePage) {
+            return;
+        }
+        const QPointF widgetPoint =
+            d->singlePageWidget->widgetPointForPagePoint(pagePoint);
+        if (widgetPoint.isNull()) {
+            return;
+        }
+        QScrollBar* horizontal = d->singlePageScrollArea->horizontalScrollBar();
+        QScrollBar* vertical = d->singlePageScrollArea->verticalScrollBar();
+        horizontal->setValue(qRound(widgetPoint.x() - viewportPosition.x()));
+        vertical->setValue(qRound(widgetPoint.y() - viewportPosition.y()));
+    });
+}
+
+void PDFViewer::applyPendingSinglePageAnchor() {
+    if (!d->hasPendingSinglePageAnchor ||
+        d->currentViewMode != PDFViewMode::SinglePage) {
+        return;
+    }
+    if (d->pendingSinglePageAnchor.page != d->currentPageNumber) {
+        return;
+    }
+    d->hasPendingSinglePageAnchor = false;
+    applySinglePageAnchor(d->pendingSinglePageAnchor.pagePoint,
+                          d->singlePageScrollArea->viewport()->rect().center());
 }
 
 void PDFViewer::saveZoomSettings() { d->zoomController->saveSettings(); }
@@ -1420,25 +1702,51 @@ void PDFViewer::saveZoomSettings() { d->zoomController->saveSettings(); }
 void PDFViewer::loadZoomSettings() { d->zoomController->loadSettings(); }
 
 bool PDFViewer::eventFilter(QObject* object, QEvent* event) {
-    // 处理连续滚动区域的Ctrl+滚轮缩放
-    if ((object == d->continuousScrollArea ||
-         object == d->continuousScrollArea->viewport()) &&
-        event->type() == QEvent::Wheel) {
-        QWheelEvent* wheelEvent = static_cast<QWheelEvent*>(event);
+    // During construction the single-page area installs this filter before the
+    // continuous area exists, and styling can deliver polish events to it.
+    QAbstractScrollArea* continuousArea = d->continuousScrollArea;
+    const bool fromContinuousArea =
+        continuousArea &&
+        (object == continuousArea || object == continuousArea->viewport());
+    const bool continuousInput =
+        isContinuousMode(d->currentViewMode) && d->document &&
+        (fromContinuousArea || object == d->continuousCanvas);
+    auto zoomAt = [this](double factor, const QPointF& globalPosition) {
+        if (!qIsFinite(factor) || factor <= 0.0 || !d->continuousScrollArea ||
+            qAbs(qBound(0.1, factor, 5.0) - getCurrentZoom()) < 0.001) {
+            return;
+        }
+        d->pendingZoomAnchor = d->captureContinuousAnchor(
+            d->continuousScrollArea->viewport()->mapFromGlobal(globalPosition));
+        d->zoomController->setZoom(factor);
+    };
+    if (continuousInput && event->type() == QEvent::Wheel) {
+        auto* wheelEvent = static_cast<QWheelEvent*>(event);
         if (wheelEvent->modifiers() & Qt::ControlModifier) {
-            int delta = wheelEvent->angleDelta().y();
+            const int delta = wheelEvent->angleDelta().y() != 0
+                                  ? wheelEvent->angleDelta().y()
+                                  : wheelEvent->pixelDelta().y();
             if (delta != 0) {
-                double scaleDelta = delta > 0 ? 1.15 : (1.0 / 1.15);
-                double newZoom = d->zoomController->currentZoom() * scaleDelta;
-                d->zoomController->setZoom(newZoom);
+                zoomAt(getCurrentZoom() * (delta > 0 ? 1.15 : (1.0 / 1.15)),
+                       wheelEvent->globalPosition());
             }
+            event->accept();
             return true;
         }
     }
+#if QT_CONFIG(gestures)
+    if (continuousInput && event->type() == QEvent::NativeGesture) {
+        auto* gesture = static_cast<QNativeGestureEvent*>(event);
+        if (gesture->gestureType() == Qt::ZoomNativeGesture) {
+            zoomAt(getCurrentZoom() * (1.0 + gesture->value()),
+                   gesture->globalPosition());
+            event->accept();
+            return true;
+        }
+    }
+#endif
 
-    if ((object == d->continuousScrollArea ||
-         object == d->continuousScrollArea->viewport()) &&
-        event->type() == QEvent::Resize &&
+    if (fromContinuousArea && event->type() == QEvent::Resize &&
         isContinuousMode(d->currentViewMode) && d->document) {
         QResizeEvent* resizeEvent = static_cast<QResizeEvent*>(event);
         const char* resizeObject =
@@ -1471,6 +1779,16 @@ bool PDFViewer::eventFilter(QObject* object, QEvent* event) {
             d->continuousLayoutFingerprint.viewportWidth,
             resizeFingerprint.zoomKey, d->continuousLayoutFingerprint.zoomKey);
         d->continuousResizeTimer->start();
+    }
+
+    QAbstractScrollArea* singleArea = d->singlePageScrollArea;
+    if (singleArea &&
+        (object == singleArea || object == singleArea->viewport()) &&
+        event->type() == QEvent::Resize &&
+        d->currentViewMode == PDFViewMode::SinglePage && d->document &&
+        isFitZoomType()) {
+        // Recompute fit after the viewport has its new size.
+        QTimer::singleShot(0, this, &PDFViewer::applyFitZoom);
     }
 
     return QWidget::eventFilter(object, event);
@@ -1517,8 +1835,11 @@ void PDFViewer::setRotation(int degrees) {
         return;
     }
 
-    // 确保旋转角度是90度的倍数
-    degrees = ((degrees % 360) + 360) % 360;
+    if (degrees % 90 != 0) {
+        LOG_WARNING("Unsupported viewer rotation: {}", degrees);
+        return;
+    }
+    degrees = normalizeRotation(degrees);
 
     if (degrees != d->currentRotation) {
         int oldRotation = d->currentRotation;
@@ -1533,7 +1854,7 @@ void PDFViewer::setRotation(int degrees) {
                         d->document->page(d->currentPageNumber));
                     if (page) {
                         d->singlePageWidget->setPage(
-                            page.release(), d->zoomController->currentZoom(),
+                            std::move(page), d->zoomController->currentZoom(),
                             d->currentRotation);
                     } else {
                         throw std::runtime_error(
@@ -1543,6 +1864,11 @@ void PDFViewer::setRotation(int degrees) {
             } else {
                 // 更新连续视图中的所有页面
                 updateContinuousViewRotation();
+            }
+
+            if (d->currentViewMode == PDFViewMode::SinglePage &&
+                isFitZoomType()) {
+                applyFitZoom();
             }
 
             emit rotationChanged(d->currentRotation);

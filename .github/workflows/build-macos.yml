@@ -47,13 +47,27 @@ jobs:
             cairo fontconfig freetype gettext glib gpgme jpeg-turbo libpng libtiff little-cms2 nspr nss openjpeg
           key: ${{ env.CACHE_VERSION }}-${{ runner.os }}-${{ matrix.arch }}-Homebrew
 
+      - name: Fingerprint Homebrew dependencies
+        id: brew-fingerprint
+        run: |
+          # The cached poppler build records absolute Homebrew paths. When a
+          # dependency is upgraded, its old Cellar path disappears and
+          # `ninja install` fails, so rebuild poppler whenever any of the
+          # installed versions change.
+          versions=$(brew list --versions \
+            cmake ninja qt@6 pkg-config spdlog cairo fontconfig freetype \
+            gettext glib gpgme jpeg-turbo libpng libtiff little-cms2 nspr \
+            nss openjpeg)
+          echo "hash=$(printf '%s' "$versions" | shasum -a 256 | cut -d' ' -f1)" \
+            >> "$GITHUB_OUTPUT"
+
       - name: Restore poppler-qt6 install cache
         id: poppler-cache
         uses: actions/cache@v4
         with:
           path: |
                 /tmp/poppler
-          key: ${{ runner.os }}-${{ matrix.arch }}-${{ env.CACHE_VERSION }}-${{ env.poppler-version }}-poppler-qt6
+          key: ${{ runner.os }}-${{ matrix.arch }}-${{ env.CACHE_VERSION }}-${{ env.poppler-version }}-${{ steps.brew-fingerprint.outputs.hash }}-poppler-qt6
 
       - name: install poppler-qt6 cache
         if: steps.poppler-cache.outputs.cache-hit == 'true'
@@ -274,7 +288,10 @@ jobs:
   # Build summary and status
   build-summary:
     name: macOS Build Summary
-    runs-on: macos-latest
+    # Only reads artifacts and writes a summary, so it does not need a macOS
+    # runner. macOS hosted runners are often capacity-constrained, which left
+    # this gate job queued until it was cancelled.
+    runs-on: ubuntu-latest
     needs: [build]
     if: always()
 
