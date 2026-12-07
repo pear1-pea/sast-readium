@@ -6,22 +6,19 @@
 #include <QFutureWatcher>
 #include <QList>
 #include <QObject>
+#include <QRectF>
 #include <QRegularExpression>
 #include <QString>
 #include <QTimer>
 
-/**
- * Represents a single search result with enhanced coordinate transformation
- * support
- */
 struct SearchResult {
     int pageNumber;
     QString text;
     QString context;
-    QRectF boundingRect;  // PDF coordinates with a bottom-left origin
+    QRectF
+        boundingRect;  // Top-left page points in Poppler's default orientation
     int startIndex;
     int length;
-    QRectF widgetRect;     // Transformed widget coordinates for highlighting
     bool isCurrentResult;  // Whether this is the currently selected result
 
     SearchResult()
@@ -35,11 +32,6 @@ struct SearchResult {
           startIndex(start),
           length(len),
           isCurrentResult(false) {}
-
-    // Transform PDF coordinates to widget coordinates
-    void transformToWidgetCoordinates(double scaleFactor, int rotation,
-                                      const QSizeF& pageSize,
-                                      const QSize& widgetSize);
 
     // Check if the result is valid for highlighting
     bool isValidForHighlight() const {
@@ -116,6 +108,7 @@ public:
 signals:
     void searchStarted();
     void searchFinished(int resultCount);
+    void resultsUpdated(const QList<SearchResult>& results);
     void searchCancelled();
     void searchError(const QString& error);
     void currentResultChanged(int index);

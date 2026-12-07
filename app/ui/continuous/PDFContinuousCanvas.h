@@ -18,6 +18,7 @@
 #include "model/AnnotationModel.h"
 #include "model/SearchModel.h"
 #include "rag/domain/EvidenceHighlightRequest.h"
+#include "utils/PDFPageCoordinateTransform.h"
 
 class PDFContinuousRenderScheduler;
 class QPainter;
@@ -46,6 +47,9 @@ public:
     void retryFailedRenders();
     void setSearchResults(const QHash<int, QList<SearchResult>>& resultsByPage);
     void clearSearchHighlights();
+    bool hasSearchHighlights() const {
+        return !m_searchResultsByPage.isEmpty();
+    }
     void setEvidenceHighlights(
         const QVector<Rag::EvidenceHighlightRequest>& highlights);
     void clearEvidenceHighlights();
@@ -60,6 +64,8 @@ public:
     void setAnnotationFont(const QString& family, int size);
     bool copySelectedText();
     bool hasTextSelection() const;
+    void setSinglePageTargetZoom(double zoom);
+    bool isSinglePageFrameReady() const;
 
     QRectF viewportRectInDocument() const;
     QPair<int, int> visiblePageRange(qreal preloadMargin = 0.0) const;
@@ -101,6 +107,11 @@ protected:
 private:
     void updateVisibleRangeSignals();
     void recordScroll(const QPointF& delta);
+    bool isSinglePageLayout() const;
+    PDFContinuousRenderRequest singlePageRasterRequest(qreal dpr) const;
+    void requestSinglePageRender(qreal dpr);
+    PDFContinuousCachedImage singlePageImage(
+        const PDFContinuousRenderRequest& target, bool allowPreview) const;
     PDFContinuousRenderRequest rasterRequest(int pageIndex, qreal dpr,
                                              qint64 budget,
                                              double density) const;
@@ -114,10 +125,7 @@ private:
                                 const PDFPageGeometry& geometry);
     void drawAnnotationOverlays(QPainter& painter, int pageIndex,
                                 const PDFPageGeometry& geometry);
-    void drawTextSelection(QPainter& painter, int pageIndex,
-                           const PDFPageGeometry& geometry);
-    QRectF pageRectToViewportRect(const QRectF& pageRect,
-                                  const PDFPageGeometry& geometry) const;
+    void drawTextSelection(QPainter& painter, int pageIndex);
     QRectF annotationRectToViewportRect(const QRectF& annotationRect,
                                         const PDFPageGeometry& geometry) const;
     void emitTypedLinkClicked(const Poppler::Link* link);
@@ -133,6 +141,8 @@ private:
     qreal m_contentOffsetX = 0.0;
     qreal m_contentOffsetY = 0.0;
     PDFContinuousImageCache* m_imageCache = nullptr;
+    PDFContinuousCachedImage m_activeSinglePageFrame;
+    std::optional<double> m_singlePageTargetZoom;
     PDFContinuousRenderScheduler* m_renderScheduler = nullptr;
     mutable std::unordered_map<int, std::vector<std::unique_ptr<Poppler::Link>>>
         m_pageLinks;
@@ -161,8 +171,12 @@ private:
     const Poppler::Link* m_hoveredLink = nullptr;
     int m_hoveredLinkPage = -1;
     bool m_isSelectingText = false;
-    std::optional<PDFPageHit> m_selectionStart;
-    std::optional<PDFPageHit> m_selectionEnd;
+    struct Selection {
+        int pageIndex;
+        pdf::coord::PagePointPt start;
+        pdf::coord::PagePointPt end;
+    };
+    std::optional<Selection> m_selection;
     bool m_annotationMode = false;
     AnnotationType m_annotationTool = AnnotationType::Highlight;
     QColor m_annotationColor = Qt::yellow;

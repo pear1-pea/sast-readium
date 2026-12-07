@@ -3,10 +3,12 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QFile>
+#include <QLineEdit>
 #include <QLineF>
 #include <QMouseEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSettings>
 #include <QShortcut>
 #include <QSignalSpy>
 #include <QStandardPaths>
@@ -14,10 +16,15 @@
 #include <QTemporaryDir>
 #include <QWheelEvent>
 #include <QtTest/QtTest>
+#include "../../app/model/SearchModel.h"
+#include "../../app/ui/continuous/PDFContinuousBlueprint.h"
 #include "../../app/ui/continuous/PDFContinuousCanvas.h"
 #include "../../app/ui/continuous/PDFContinuousRenderScheduler.h"
+#include "../../app/ui/continuous/PDFContinuousTypes.h"
 #include "../../app/ui/page/PDFPageWidget.h"
 #include "../../app/ui/viewer/PDFViewer.h"
+#include "../../app/ui/widgets/SearchWidget.h"
+#include "../../app/utils/PDFPageCoordinateTransform.h"
 
 // ---------------------------------------------------------------------------
 // Build a valid inline PDF with correct xref offsets.
@@ -175,6 +182,10 @@ struct ContinuousFixture {
         options.rotation = rotation;
         options.layoutType = type;
         options.viewportWidth = canvas.width();
+        options.viewportHeight = canvas.height();
+        if (type == PDFLayoutType::SinglePage) {
+            options.currentPageIndex = 0;
+        }
         auto blueprint = std::make_shared<PDFContinuousBlueprint>();
         blueprint->rebuild(sizes, options);
         canvas.setBlueprint(blueprint);
@@ -222,6 +233,17 @@ bool isBlue(const QColor& color) {
     return color.blue() > 100 && color.blue() > color.red() + 50 &&
            color.blue() > color.green() + 50;
 }
+
+// The backend choice is read once when the viewer is constructed.
+struct UnifiedSinglePageSetting {
+    UnifiedSinglePageSetting() {
+        QSettings().setValue(QStringLiteral("viewer.unifiedSinglePageBackend"),
+                             true);
+    }
+    ~UnifiedSinglePageSetting() {
+        QSettings().remove(QStringLiteral("viewer.unifiedSinglePageBackend"));
+    }
+};
 }  // namespace
 
 static QString writePdf(const QString& fileName, const QByteArray& data) {
@@ -236,7 +258,7 @@ static QString writePdf(const QString& fileName, const QByteArray& data) {
     return path;
 }
 
-static void dragSelectOn(PDFPageWidget* widget, const QPointF& from,
+static void dragSelectOn(QWidget* widget, const QPointF& from,
                          const QPointF& to) {
     QMouseEvent press(QEvent::MouseButtonPress, from,
                       widget->mapToGlobal(from.toPoint()), Qt::LeftButton,
@@ -313,7 +335,14 @@ private slots:
     void testCopyIsBlockedWhileFrameIsPending();
     void testRenderFailureEmitsError();
     void testSinglePageAnchorSurvivesModeRoundTrip();
-    void testSearchResultCoordinateTransform();
+    void testSearchResultsKeepPopplerPageSpace();
+    void testManualSearchPublishesHighlights();
+    void testClearSearchClearsBothBackendOverlays();
+    void testSearchModelClearCancelsPendingRealtimeQuery();
+    void testUnifiedSinglePageBackendRoutesToCanvas();
+    void testUnifiedSinglePageRestoresViewport();
+    void testSinglePageAcceptsBudgetLimitedFrame();
+    void testSinglePageDrawsRotatedAnnotationPoints();
     void testStylesheetPolishBeforeContinuousAreaDoesNotCrash();
 };
 
@@ -493,6 +522,8 @@ void TestPDFViewer::testViewportCaptureRestore() {
     QCoreApplication::processEvents();
     m_viewer->goToPage(1);
     m_viewer->setZoom(1.5);
+    // Let the deferred zoom rebuild settle before capturing the anchor.
+    QTest::qWait(150);
     QCoreApplication::processEvents();
 
     const PDFViewerPosition position = m_viewer->captureViewport();
@@ -1505,22 +1536,303 @@ void TestPDFViewer::testStylesheetPolishBeforeContinuousAreaDoesNotCrash() {
     QCOMPARE(styled.getViewMode(), PDFViewMode::SinglePage);
 }
 
-void TestPDFViewer::testSearchResultCoordinateTransform() {
-    // Independent expected geometry: 600x800pt page, 200% zoom, no rotation.
+void TestPDFViewer::testSearchResultsKeepPopplerPageSpace() {
+    // Production input: SearchModel must expose Poppler's top-left rectangles
+    // unchanged, so every view can project them with the shared geometry.
+    auto document = std::shared_ptr<Poppler::Document>(
+        Poppler::Document::load(m_pdfPath).release());
+    QVERIFY(document != nullptr);
+
+    SearchModel model;
+    model.startSearch(document, QStringLiteral("PAGE_0_ALPHA"));
+    QVERIFY(!model.getResults().isEmpty());
+
+    std::unique_ptr<Poppler::Page> page(document->page(0));
+    QVERIFY(page != nullptr);
+    const QList<QRectF> raw = page->search(QStringLiteral("PAGE_0_ALPHA"));
+    QVERIFY(!raw.isEmpty());
+    QCOMPARE(model.getResults().front().boundingRect, raw.front());
+
+    // The same rectangle projects onto the page drawing area at every angle.
+    const QSizeF pageSize = page->pageSizeF();
+    const QRectF source = raw.front();
+    for (const int rotation : {0, 90, 180, 270}) {
+        const auto metrics = pdf::coord::PageMetrics{
+            pageSize, pdf::coord::readerRotationFromDegrees(rotation)};
+        const QSizeF rotated = pdf::coord::rotatedPageSizePt(metrics);
+        const QRectF drawing(0, 0, rotated.width() * 2.0,
+                             rotated.height() * 2.0);
+        const QRectF projected =
+            pdf::coord::pageToViewport(pdf::coord::PageRectPt{source}, metrics,
+                                       drawing)
+                .value;
+        QVERIFY(drawing.contains(projected));
+        const bool transposed = rotation % 180 != 0;
+        QCOMPARE(
+            projected.size(),
+            QSizeF(transposed ? source.height() * 2.0 : source.width() * 2.0,
+                   transposed ? source.width() * 2.0 : source.height() * 2.0));
+    }
+}
+
+void TestPDFViewer::testManualSearchPublishesHighlights() {
+    PDFViewer viewer(nullptr, false);
+    viewer.resize(900, 1000);
+    viewer.show();
+    auto document = Poppler::Document::load(m_pdfPath);
+    QVERIFY(document != nullptr);
+    viewer.setDocument(std::move(document), m_pdfPath);
+    viewer.setViewMode(PDFViewMode::ContinuousScroll);
+    auto* search = viewer.findChild<SearchWidget*>();
+    auto* canvas = viewer.findChild<PDFContinuousCanvas*>();
+    QVERIFY(search != nullptr);
+    QVERIFY(canvas != nullptr);
+    auto* input = search->findChild<QLineEdit*>();
+    QVERIFY(input != nullptr);
+    input->setText(QStringLiteral("PAGE_1_ALPHA"));
+    search->performRealTimeSearch();
+    search->performSearch();
+    QCOMPARE(search->getResultCount(), 1);
+    QCOMPARE(viewer.getCurrentPage(), 1);
+    QVERIFY(canvas->hasSearchHighlights());
+}
+
+void TestPDFViewer::testClearSearchClearsBothBackendOverlays() {
+    m_viewer->resize(900, 1000);
+    m_viewer->show();
+    m_viewer->setViewMode(PDFViewMode::ContinuousScroll);
+    QCoreApplication::processEvents();
+
+    auto* canvas = m_viewer->findChild<PDFContinuousCanvas*>();
+    QVERIFY(canvas != nullptr);
+
+    // Earlier tests replace the viewer document, so reload the fixture instead
+    // of dereferencing the initTestCase pointer.
+    auto document = std::shared_ptr<Poppler::Document>(
+        Poppler::Document::load(m_pdfPath).release());
+    QVERIFY(document != nullptr);
+    std::unique_ptr<Poppler::Page> page(document->page(0));
+    QVERIFY(page != nullptr);
+    const QList<QRectF> rects = page->search(QStringLiteral("PAGE_0_ALPHA"));
+    QVERIFY(!rects.isEmpty());
     SearchResult result;
     result.pageNumber = 0;
-    // PDF space is bottom-left origin: y=680..704 becomes top=96..120.
-    result.boundingRect = QRectF(72, 800 - 120, 100, 24);
-    result.transformToWidgetCoordinates(2.0, 0, QSizeF(600, 800),
-                                        QSize(1200, 1600));
-    QCOMPARE(result.widgetRect, QRectF(144, 192, 200, 48));
+    result.text = QStringLiteral("PAGE_0_ALPHA");
+    result.boundingRect = rects.front();
+    m_viewer->setSearchResults({result});
+    QCoreApplication::processEvents();
+    QVERIFY(canvas->hasSearchHighlights());
 
-    SearchResult rotated;
-    rotated.pageNumber = 0;
-    rotated.boundingRect = QRectF(72, 800 - 120, 100, 24);
-    rotated.transformToWidgetCoordinates(2.0, 90, QSizeF(600, 800),
-                                         QSize(1600, 1200));
-    QCOMPARE(rotated.widgetRect, QRectF(1360, 144, 48, 200));
+    m_viewer->goToPage(0);
+    m_viewer->setViewMode(PDFViewMode::SinglePage);
+    QCoreApplication::processEvents();
+    auto* single = m_viewer->findChild<PDFPageWidget*>();
+    QVERIFY(single != nullptr);
+    QVERIFY(single->hasSearchResults());
+    QVERIFY(!canvas->isVisible());
+    QVERIFY(canvas->hasSearchHighlights());
+
+    m_viewer->clearSearch();
+    QVERIFY(!single->hasSearchResults());
+    QVERIFY(!canvas->hasSearchHighlights());
+
+    m_viewer->setViewMode(PDFViewMode::ContinuousScroll);
+    QCoreApplication::processEvents();
+    QVERIFY(!canvas->hasSearchHighlights());
+}
+
+void TestPDFViewer::testSearchModelClearCancelsPendingRealtimeQuery() {
+    auto document = std::shared_ptr<Poppler::Document>(
+        Poppler::Document::load(m_pdfPath).release());
+    QVERIFY(document != nullptr);
+
+    SearchModel model;
+    QSignalSpy updated(&model, &SearchModel::realTimeResultsUpdated);
+    model.startRealTimeSearch(document, QStringLiteral("PAGE_0_ALPHA"));
+    model.clearResults();
+    QTest::qWait(450);  // Past the 300 ms real-time debounce.
+
+    QCOMPARE(updated.count(), 0);
+    QVERIFY(model.getResults().isEmpty());
+}
+
+void TestPDFViewer::testUnifiedSinglePageBackendRoutesToCanvas() {
+    UnifiedSinglePageSetting setting;
+    PDFViewer viewer(nullptr, false);
+    viewer.resize(900, 1000);
+    viewer.show();
+
+    auto document = std::shared_ptr<Poppler::Document>(
+        Poppler::Document::load(m_pdfPath).release());
+    QVERIFY(document != nullptr);
+    viewer.setDocument(document, m_pdfPath);
+    QCoreApplication::processEvents();
+
+    auto* canvas = viewer.findChild<PDFContinuousCanvas*>();
+    QVERIFY(canvas != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        canvas->blueprint() != nullptr &&
+            canvas->blueprint()->layoutOptions().layoutType ==
+                PDFLayoutType::SinglePage,
+        5000);
+    QVERIFY(canvas->blueprint()->laidOutPageIndices() == QVector<int>{0});
+    QTRY_VERIFY_WITH_TIMEOUT(canvas->isSinglePageFrameReady(), 8000);
+
+    // Same-sized pages still advance the global page identity.
+    viewer.goToPage(2);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().currentPageIndex, 2);
+    QVERIFY(canvas->blueprint()->laidOutPageIndices() == QVector<int>{2});
+    QTRY_VERIFY_WITH_TIMEOUT(canvas->isSinglePageFrameReady(), 8000);
+
+    // Zero reusable cache keeps the bounded active frame working.
+    viewer.setCacheSize(0);
+    QCOMPARE(viewer.getCacheSize(), 0);
+    viewer.goToPage(1);
+    QTRY_VERIFY_WITH_TIMEOUT(canvas->isSinglePageFrameReady(), 8000);
+
+    const QRectF content = canvas->blueprint()->pageContentRect(1);
+    QVERIFY(!content.isEmpty());
+    dragSelectOn(
+        canvas, canvas->documentToViewport(content.topLeft() + QPointF(30, 20)),
+        canvas->documentToViewport(content.topLeft() + QPointF(500, 140)));
+    QVERIFY(canvas->hasTextSelection());
+    QApplication::clipboard()->clear();
+    viewer.copySelectedText();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("PAGE_1_ALPHA"));
+
+    // Zoom keeps the selection in page space and the committed frame still
+    // yields the same text.
+    const QString clipboardSentinel = QStringLiteral("unchanged while pending");
+    QApplication::clipboard()->setText(clipboardSentinel);
+    viewer.setZoom(2.0);
+    QVERIFY(canvas->hasTextSelection());
+    QVERIFY(!canvas->isSinglePageFrameReady());
+    viewer.copySelectedText();
+    QCOMPARE(QApplication::clipboard()->text(), clipboardSentinel);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, 2.0);
+    QTRY_VERIFY_WITH_TIMEOUT(canvas->isSinglePageFrameReady(), 8000);
+    QVERIFY(canvas->hasTextSelection());
+    viewer.copySelectedText();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("PAGE_1_ALPHA"));
+
+    viewer.setZoom(1.0);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, 1.0);
+    QSignalSpy rendered(canvas, &PDFContinuousCanvas::renderApplied);
+    for (const auto mode : {PDFViewMode::ContinuousScroll,
+                            PDFViewMode::DoublePage, PDFViewMode::GridView}) {
+        viewer.setViewMode(mode);
+        viewer.clearCache();
+        QTRY_VERIFY_WITH_TIMEOUT(!rendered.isEmpty(), 8000);
+        rendered.clear();
+    }
+}
+
+void TestPDFViewer::testUnifiedSinglePageRestoresViewport() {
+    UnifiedSinglePageSetting setting;
+    PDFViewer viewer(nullptr, false);
+    viewer.resize(700, 650);
+    viewer.setZoom(1.0);
+    viewer.show();
+    auto document = Poppler::Document::load(m_pdfPath);
+    QVERIFY(document != nullptr);
+    viewer.setDocument(std::move(document), m_pdfPath);
+
+    auto* area = viewer.findChild<QAbstractScrollArea*>("continuousScrollArea");
+    auto* canvas = viewer.findChild<PDFContinuousCanvas*>();
+    QVERIFY(area != nullptr);
+    QVERIFY(canvas != nullptr);
+    auto* vertical = area->verticalScrollBar();
+    auto* horizontal = area->horizontalScrollBar();
+    QTRY_VERIFY(vertical->maximum() > 0);
+    QTRY_VERIFY(qAbs(vertical->value() -
+                     canvas->blueprint()->pageContentRect(0).top()) <= 1.0);
+
+    viewer.setRotation(90);
+    viewer.setZoom(2.0);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, 2.0);
+    QTRY_VERIFY(horizontal->maximum() > 250 && vertical->maximum() > 250);
+    QTRY_VERIFY(horizontal->isVisible() && vertical->isVisible());
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().viewportWidth,
+                 area->viewport()->width());
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().viewportHeight,
+                 area->viewport()->height());
+    const QSize savedViewportSize = area->viewport()->size();
+    horizontal->setValue(250);
+    vertical->setValue(250);
+    const PDFViewerPosition saved = viewer.captureViewport();
+    QVERIFY(saved.hasPagePoint);
+
+    viewer.goToPage(2);
+    viewer.setRotation(0);
+    viewer.setZoom(0.5);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, 0.5);
+    QTRY_COMPARE(horizontal->maximum(), 0);
+    QTRY_COMPARE(vertical->maximum(), 0);
+    QTRY_VERIFY(!horizontal->isVisible() && !vertical->isVisible());
+
+    viewer.restoreViewport(saved);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, saved.zoom);
+    QCOMPARE(canvas->blueprint()->layoutOptions().rotation, saved.rotation);
+    QCOMPARE(viewer.getCurrentPage(), saved.page);
+    QTRY_VERIFY(horizontal->isVisible() && vertical->isVisible());
+    QTRY_COMPARE(area->viewport()->size(), savedViewportSize);
+    QTRY_VERIFY((viewer.captureViewport().pagePoint - saved.pagePoint)
+                    .manhattanLength() <= 1.0);
+    QTRY_COMPARE(horizontal->value(), qRound(saved.offsetX));
+    QTRY_COMPARE(vertical->value(), qRound(saved.offsetY));
+    viewer.setZoom(1.0);
+    QTRY_COMPARE(canvas->blueprint()->layoutOptions().zoom, 1.0);
+}
+
+void TestPDFViewer::testSinglePageAcceptsBudgetLimitedFrame() {
+    ContinuousFixture fixture;
+    QVERIFY(fixture.document != nullptr);
+    constexpr qint64 budget = 512 * 1024;
+    fixture.scheduler.setResourceLimits(1, budget);
+    fixture.cache.setMaxCostBytes(0);
+    fixture.layout(2.0, 0, PDFLayoutType::SinglePage);
+    QSignalSpy applied(&fixture.canvas, &PDFContinuousCanvas::renderApplied);
+    fixture.canvas.show();
+    fixture.canvas.setRenderingEnabled(true);
+
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.canvas.isSinglePageFrameReady(), 8000);
+    QCOMPARE(applied.count(), 1);
+    QVERIFY(fixture.scheduler.statistics().peakReservedBytes <= budget);
+    QCOMPARE(fixture.cache.currentCostBytes(), 0);
+}
+
+void TestPDFViewer::testSinglePageDrawsRotatedAnnotationPoints() {
+    ContinuousFixture fixture;
+    QVERIFY(fixture.document != nullptr);
+    fixture.layout(1.0, 90, PDFLayoutType::SinglePage);
+    fixture.canvas.show();
+    fixture.canvas.setRenderingEnabled(true);
+    QTRY_VERIFY_WITH_TIMEOUT(fixture.canvas.isSinglePageFrameReady(), 8000);
+
+    PDFAnnotation line;
+    line.type = AnnotationType::Line;
+    line.startPoint = QPointF(0.3, 0.35);
+    line.endPoint = QPointF(0.6, 0.35);
+    line.boundingRect = QRectF(0.3, 0.34, 0.3, 0.02);
+    line.color = Qt::green;
+    line.lineWidth = 8;
+    PDFAnnotation ink;
+    ink.type = AnnotationType::Ink;
+    ink.inkPath = {QPointF(0.3, 0.65), QPointF(0.6, 0.65), QPointF(0.6, 0.78)};
+    ink.boundingRect = QRectF(0.3, 0.65, 0.3, 0.13);
+    ink.color = Qt::magenta;
+    ink.lineWidth = 8;
+    fixture.canvas.setAnnotations({{0, {line, ink}}});
+
+    const QPixmap frame = fixture.canvas.grab();
+    const QColor lineSample =
+        pageSample(frame, fixture.canvas, 0, QPointF(0.65, 0.45));
+    QVERIFY(lineSample.green() > 200 && lineSample.red() < 50 &&
+            lineSample.blue() < 50);
+    const QColor inkSample =
+        pageSample(frame, fixture.canvas, 0, QPointF(0.35, 0.45));
+    QVERIFY(inkSample.red() > 200 && inkSample.blue() > 200 &&
+            inkSample.green() < 50);
 }
 
 QTEST_MAIN(TestPDFViewer)

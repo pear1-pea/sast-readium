@@ -30,41 +30,6 @@ double canonicalZoom(double zoom) {
     return qRound(clamped * kZoomQuantize) / double(kZoomQuantize);
 }
 
-int normalizedRotation(int rotation) {
-    const int normalized = ((rotation % 360) + 360) % 360;
-    return (normalized % 90 == 0) ? normalized : 0;
-}
-
-QPointF rotatePagePoint(const QPointF& point, const QSizeF& pageSize,
-                        int rotation) {
-    switch (rotation) {
-        case 90:
-            return QPointF(pageSize.height() - point.y(), point.x());
-        case 180:
-            return QPointF(pageSize.width() - point.x(),
-                           pageSize.height() - point.y());
-        case 270:
-            return QPointF(point.y(), pageSize.width() - point.x());
-        default:
-            return point;
-    }
-}
-
-QPointF unrotatePagePoint(const QPointF& point, const QSizeF& pageSize,
-                          int rotation) {
-    switch (rotation) {
-        case 90:
-            return QPointF(point.y(), pageSize.height() - point.x());
-        case 180:
-            return QPointF(pageSize.width() - point.x(),
-                           pageSize.height() - point.y());
-        case 270:
-            return QPointF(pageSize.width() - point.y(), point.x());
-        default:
-            return point;
-    }
-}
-
 void applyRenderHints(Poppler::Document* document) {
     if (!document) {
         return;
@@ -72,12 +37,6 @@ void applyRenderHints(Poppler::Document* document) {
     document->setRenderHint(Poppler::Document::Antialiasing, true);
     document->setRenderHint(Poppler::Document::TextAntialiasing, true);
     document->setRenderHint(Poppler::Document::TextHinting, true);
-}
-
-QSizeF rotatedSize(const QSizeF& pageSize, int rotation) {
-    return (rotation == 90 || rotation == 270)
-               ? QSizeF(pageSize.height(), pageSize.width())
-               : pageSize;
 }
 
 QImage renderWithPage(Poppler::Page* page, double zoom, int rotation,
@@ -255,7 +214,8 @@ void PDFPageWidget::setPage(std::unique_ptr<Poppler::Page> page,
     const bool samePage = m_page && page && m_page->index() == page->index();
     m_page = std::move(page);
     currentScaleFactor = canonicalZoom(scaleFactor);
-    currentRotation = normalizedRotation(rotation);
+    currentRotation =
+        static_cast<int>(pdf::coord::readerRotationFromDegrees(rotation));
     clearSelection();
 
     if (!m_page) {
@@ -287,12 +247,12 @@ void PDFPageWidget::setScaleFactor(double factor) {
         setFixedSize(roundedLogicalSize());
     }
     scheduleRender();
-    updateSearchResultCoordinates();
     emit scaleChanged(currentScaleFactor);
 }
 
 void PDFPageWidget::setRotation(int degrees) {
-    const int rotation = normalizedRotation(degrees);
+    const int rotation =
+        static_cast<int>(pdf::coord::readerRotationFromDegrees(degrees));
     if (degrees % 90 != 0 || rotation == currentRotation) {
         return;
     }
@@ -302,7 +262,6 @@ void PDFPageWidget::setRotation(int degrees) {
         setFixedSize(roundedLogicalSize());
     }
     scheduleRender();
-    updateSearchResultCoordinates();
 }
 
 int PDFPageWidget::pageIndex() const { return m_page ? m_page->index() : -1; }
@@ -333,11 +292,13 @@ bool PDFPageWidget::committedMatchesTarget() const {
     return m_hasCommittedFrame && m_committedKey == targetFrameKey();
 }
 
+pdf::coord::PageMetrics PDFPageWidget::pageMetrics() const {
+    return {m_page ? m_page->pageSizeF() : QSizeF(),
+            pdf::coord::readerRotationFromDegrees(currentRotation)};
+}
+
 QSizeF PDFPageWidget::rotatedPageSize() const {
-    if (!m_page) {
-        return {};
-    }
-    return rotatedSize(m_page->pageSizeF(), currentRotation);
+    return pdf::coord::rotatedPageSizePt(pageMetrics());
 }
 
 QSizeF PDFPageWidget::logicalPageSize() const {
@@ -352,32 +313,21 @@ QSize PDFPageWidget::roundedLogicalSizeFor(int zoomKey) const {
     if (!m_page) {
         return {};
     }
-    const QSizeF pageSize = rotatedSize(m_page->pageSizeF(), currentRotation);
+    const QSizeF pageSize = rotatedPageSize();
     return QSize(qMax(1, qRound(pageSize.width() * zoomKey / kZoomQuantize)),
                  qMax(1, qRound(pageSize.height() * zoomKey / kZoomQuantize)));
 }
 
 QPointF PDFPageWidget::pageToWidgetPoint(const QPointF& pagePoint) const {
-    const QSizeF pageSize = m_page ? m_page->pageSizeF() : QSizeF();
-    const QSizeF rotated = rotatedSize(pageSize, currentRotation);
-    if (rotated.isEmpty() || width() <= 0 || height() <= 0) {
-        return {};
-    }
-    const QPointF rotatedPoint =
-        rotatePagePoint(pagePoint, pageSize, currentRotation);
-    return QPointF(rotatedPoint.x() / rotated.width() * width(),
-                   rotatedPoint.y() / rotated.height() * height());
+    return pdf::coord::pageToViewport(pdf::coord::PagePointPt{pagePoint},
+                                      pageMetrics(), QRectF(rect()))
+        .value;
 }
 
 QPointF PDFPageWidget::widgetToPagePoint(const QPointF& widgetPoint) const {
-    const QSizeF pageSize = m_page ? m_page->pageSizeF() : QSizeF();
-    const QSizeF rotated = rotatedSize(pageSize, currentRotation);
-    if (rotated.isEmpty() || width() <= 0 || height() <= 0) {
-        return {};
-    }
-    const QPointF rotatedPoint(widgetPoint.x() / width() * rotated.width(),
-                               widgetPoint.y() / height() * rotated.height());
-    return unrotatePagePoint(rotatedPoint, pageSize, currentRotation);
+    return pdf::coord::viewportToPage(pdf::coord::ViewportPointPx{widgetPoint},
+                                      pageMetrics(), QRectF(rect()))
+        .value;
 }
 
 QPointF PDFPageWidget::pagePointAtWidgetPoint(
@@ -390,21 +340,9 @@ QPointF PDFPageWidget::widgetPointForPagePoint(const QPointF& pagePoint) const {
 }
 
 QRectF PDFPageWidget::pageRectToWidget(const QRectF& pageRect) const {
-    if (pageRect.isEmpty()) {
-        return {};
-    }
-    const QPointF topLeft = pageToWidgetPoint(pageRect.topLeft());
-    const QPointF bottomRight = pageToWidgetPoint(pageRect.bottomRight());
-    return QRectF(topLeft, bottomRight).normalized();
-}
-
-QRectF PDFPageWidget::widgetRectToPage(const QRectF& widgetRect) const {
-    if (widgetRect.isEmpty()) {
-        return {};
-    }
-    return QRectF(widgetToPagePoint(widgetRect.topLeft()),
-                  widgetToPagePoint(widgetRect.bottomRight()))
-        .normalized();
+    return pdf::coord::pageToViewport(pdf::coord::PageRectPt{pageRect},
+                                      pageMetrics(), QRectF(rect()))
+        .value;
 }
 
 void PDFPageWidget::scheduleRender() {
@@ -504,7 +442,6 @@ void PDFPageWidget::applyFrame(const QPixmap& pixmap, const FrameKey& key) {
                               pixmap);
     }
 
-    updateSearchResultCoordinates();
     update();
     emit frameCommitted(key.pageIndex);
 }
@@ -720,7 +657,6 @@ QString PDFPageWidget::selectedText() const {
 void PDFPageWidget::setSearchResults(const QList<SearchResult>& results) {
     m_searchResults = results;
     m_currentSearchResultIndex = -1;
-    updateSearchResultCoordinates();
     update();
 }
 
@@ -762,39 +698,29 @@ void PDFPageWidget::updateHighlightColors(const QColor& normalColor,
     update();
 }
 
-void PDFPageWidget::updateSearchResultCoordinates() {
-    if (!m_page || m_searchResults.isEmpty()) {
-        return;
-    }
-
-    const QSizeF pageSize = m_page->pageSizeF();
-    const QSize widgetSize = size();
-
-    for (SearchResult& result : m_searchResults) {
-        result.transformToWidgetCoordinates(currentScaleFactor, currentRotation,
-                                            pageSize, widgetSize);
-    }
-}
-
 void PDFPageWidget::drawSearchHighlights(QPainter& painter) {
-    if (m_searchResults.isEmpty()) {
+    if (!m_page || m_searchResults.isEmpty()) {
         return;
     }
 
     painter.save();
 
     for (const SearchResult& result : m_searchResults) {
-        if (!result.isValidForHighlight() || result.widgetRect.isEmpty()) {
+        if (!result.isValidForHighlight() || result.pageNumber != pageIndex()) {
+            continue;
+        }
+        const QRectF widgetRect = pageRectToWidget(result.boundingRect);
+        if (widgetRect.isEmpty()) {
             continue;
         }
 
-        QColor highlightColor = result.isCurrentResult ? m_currentHighlightColor
-                                                       : m_normalHighlightColor;
-
-        painter.fillRect(result.widgetRect, highlightColor);
+        const QColor highlightColor = result.isCurrentResult
+                                          ? m_currentHighlightColor
+                                          : m_normalHighlightColor;
+        painter.fillRect(widgetRect, highlightColor);
         if (result.isCurrentResult) {
             painter.setPen(QPen(highlightColor.darker(150), 2));
-            painter.drawRect(result.widgetRect);
+            painter.drawRect(widgetRect);
         }
     }
 

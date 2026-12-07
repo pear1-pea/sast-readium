@@ -8,6 +8,10 @@ class TestPDFContinuousBlueprint : public QObject {
 private slots:
     void testEmptyBlueprint();
     void testSinglePageLayout();
+    void testSinglePageRetainsGlobalPageIdentity();
+    void testSinglePageCentersAfterViewportHeightChange();
+    void testSinglePageOverflowPreservesMargins();
+    void testSinglePageWithoutActivePage();
     void testMultiPageLayout();
     void testRotationSwapsDimensions();
     void testStrictHitTest();
@@ -57,10 +61,138 @@ void TestPDFContinuousBlueprint::testSinglePageLayout() {
     QCOMPARE(geometry->contentRect.center().x(), 250.0);
 }
 
+void TestPDFContinuousBlueprint::testSinglePageRetainsGlobalPageIdentity() {
+    const QVector<QSizeF> pages{QSizeF(800, 900), QSizeF(200, 300),
+                                QSizeF(200, 300), QSizeF(900, 800)};
+    PDFContinuousLayoutOptions options = defaultOptions();
+    options.layoutType = PDFLayoutType::SinglePage;
+    options.currentPageIndex = 1;
+    options.viewportHeight = 600;
+
+    PDFContinuousBlueprint blueprint;
+    blueprint.rebuild(pages, options);
+
+    QVERIFY(!blueprint.isEmpty());
+    QCOMPARE(blueprint.pageCount(), 4);
+    QCOMPARE(blueprint.documentSize(), QSizeF(500, 600));
+    QCOMPARE(blueprint.laidOutPageIndices(), QVector<int>{1});
+    QVERIFY(blueprint.pageGeometry(0) == nullptr);
+    QVERIFY(blueprint.pageGeometry(2) == nullptr);
+    QVERIFY(blueprint.pageGeometry(3) == nullptr);
+    const PDFPageGeometry* geometry = blueprint.pageGeometry(1);
+    QVERIFY(geometry != nullptr);
+    QCOMPARE(geometry->pageIndex, 1);
+    const QRectF pageRect(150, 150, 200, 300);
+    QCOMPARE(geometry->contentRect, pageRect);
+
+    const QPointF documentPoint(180, 170);
+    const auto hit = blueprint.hitTest(documentPoint);
+    QVERIFY(hit.has_value());
+    QCOMPARE(hit->pageIndex, 1);
+    QCOMPARE(hit->pagePoint, QPointF(30, 20));
+    QCOMPARE(blueprint.pageToDocument(hit->pageIndex, hit->pagePoint),
+             documentPoint);
+    QCOMPARE(blueprint.pageAt(QPointF(150, 149)), -1);
+
+    const QRectF viewport(QPointF(0, 0), blueprint.documentSize());
+    QCOMPARE(blueprint.currentPageForViewport(viewport, 0), 1);
+    QCOMPARE(blueprint.currentPageForViewport(QRectF(0, 0, 100, 100), 0), 1);
+    QCOMPARE(blueprint.captureAnchor(viewport, 0).pageIndex, 1);
+
+    const auto revision = blueprint.revision();
+    options.currentPageIndex = 2;
+    blueprint.rebuild(pages, options);
+    QVERIFY(blueprint.revision() > revision);
+    QCOMPARE(blueprint.pageCount(), 4);
+    QCOMPARE(blueprint.laidOutPageIndices(), QVector<int>{2});
+    QVERIFY(blueprint.pageGeometry(1) == nullptr);
+    QCOMPARE(blueprint.pageDocumentRect(2), pageRect);
+    QCOMPARE(blueprint.pageAt(documentPoint), 2);
+    QCOMPARE(blueprint.currentPageForViewport(viewport, 1), 2);
+}
+
+void TestPDFContinuousBlueprint::
+    testSinglePageCentersAfterViewportHeightChange() {
+    const QVector<QSizeF> pages{QSizeF(200, 300), QSizeF(200, 300)};
+    PDFContinuousLayoutOptions options = defaultOptions();
+    options.layoutType = PDFLayoutType::SinglePage;
+    options.currentPageIndex = 1;
+    options.viewportHeight = 400;
+
+    PDFContinuousBlueprint blueprint;
+    blueprint.rebuild(pages, options);
+    QCOMPARE(blueprint.documentSize(), QSizeF(500, 400));
+    QCOMPARE(blueprint.pageDocumentRect(1), QRectF(150, 50, 200, 300));
+
+    options.viewportHeight = 600;
+    blueprint.rebuild(pages, options);
+    QCOMPARE(blueprint.documentSize(), QSizeF(500, 600));
+    QCOMPARE(blueprint.pageDocumentRect(1), QRectF(150, 150, 200, 300));
+    QCOMPARE(blueprint.scrollOffsetForPage(1, 600, PageScrollAlignment::Center),
+             0.0);
+}
+
+void TestPDFContinuousBlueprint::testSinglePageOverflowPreservesMargins() {
+    const QVector<QSizeF> pages{QSizeF(900, 900), QSizeF(300, 200)};
+    PDFContinuousLayoutOptions options = defaultOptions();
+    options.layoutType = PDFLayoutType::SinglePage;
+    options.currentPageIndex = 1;
+    options.zoom = 2.0;
+    options.rotation = -90;
+    options.documentMargins = QMarginsF(12, 14, 16, 18);
+    options.viewportWidth = 350;
+    options.viewportHeight = 400;
+
+    PDFContinuousBlueprint blueprint;
+    blueprint.rebuild(pages, options);
+    QCOMPARE(blueprint.documentSize(), QSizeF(428, 632));
+    QCOMPARE(blueprint.pageDocumentRect(1), QRectF(12, 14, 400, 600));
+    QCOMPARE(blueprint.scrollOffsetForPage(1, 400, PageScrollAlignment::Top),
+             14.0);
+    QCOMPARE(blueprint.scrollOffsetForPage(1, 400, PageScrollAlignment::Center),
+             114.0);
+    QCOMPARE(blueprint.scrollOffsetForPage(0, 400, PageScrollAlignment::Top),
+             0.0);
+
+    const QRectF viewport(78, 232, 350, 400);
+    const auto anchor = blueprint.captureAnchor(viewport, 1);
+    QCOMPARE(anchor.pageIndex, 1);
+    QCOMPARE(blueprint.restoreAnchorOffset(anchor, 400), 232.0);
+    QCOMPARE(blueprint.pageAt(viewport.center()), 1);
+
+    options.viewportHeight = 700;
+    blueprint.rebuild(pages, options);
+    QCOMPARE(blueprint.documentSize(), QSizeF(428, 700));
+    QCOMPARE(blueprint.pageDocumentRect(1), QRectF(12, 48, 400, 600));
+}
+
+void TestPDFContinuousBlueprint::testSinglePageWithoutActivePage() {
+    const QVector<QSizeF> pages{QSizeF(200, 300), QSizeF(200, 300)};
+    PDFContinuousLayoutOptions options = defaultOptions();
+    options.layoutType = PDFLayoutType::SinglePage;
+    options.currentPageIndex = 1;
+
+    PDFContinuousBlueprint blueprint;
+    blueprint.rebuild(pages, options);
+
+    options.currentPageIndex = -1;
+    blueprint.rebuild(pages, options);
+    QVERIFY(blueprint.isEmpty());
+    QCOMPARE(blueprint.pageCount(), 2);
+    QVERIFY(blueprint.laidOutPageIndices().isEmpty());
+    QVERIFY(blueprint.pageGeometry(1) == nullptr);
+    QCOMPARE(blueprint.currentPageForViewport(QRectF(0, 0, 500, 400), 1), -1);
+
+    blueprint.clear();
+    QCOMPARE(blueprint.pageCount(), 0);
+    QVERIFY(blueprint.laidOutPageIndices().isEmpty());
+}
+
 void TestPDFContinuousBlueprint::testMultiPageLayout() {
     PDFContinuousBlueprint blueprint;
     blueprint.rebuild({QSizeF(200, 300), QSizeF(300, 200)}, defaultOptions());
 
+    QCOMPARE(blueprint.laidOutPageIndices(), (QVector<int>{0, 1}));
     const PDFPageGeometry* first = blueprint.pageGeometry(0);
     const PDFPageGeometry* second = blueprint.pageGeometry(1);
     QVERIFY(first != nullptr);

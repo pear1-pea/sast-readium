@@ -12,6 +12,7 @@
 #include <QVector>
 
 #include <memory>
+#include <optional>
 #include "controller/DocumentOrchestrator.h"
 #include "controller/tool.hpp"
 #include "core/AppComponents.h"
@@ -136,8 +137,7 @@ private:
     ThemeManager* m_themeManager;
     Rag::RagDocumentCoordinator* m_ragCoordinator;
     QString m_ragUiDocumentPath;
-    int m_returnPage = -1;
-    qreal m_returnOffsetY = 0.0;
+    std::optional<PDFViewerPosition> m_returnPosition;
 
     QPair<QString, int> m_pendingBookmarkNavigation;
 

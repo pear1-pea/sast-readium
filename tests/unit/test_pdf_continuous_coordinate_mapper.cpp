@@ -11,6 +11,8 @@ private slots:
     void testNormalizedRectMapping();
     void testPdfRectToNormalizedMapping();
     void testStrictHitTestUsesViewportOffset();
+    void testOriginalTopLeftRectMatchesLegacyComposition();
+    void testStoredEvidenceRectMapsOntoContent();
 };
 
 static std::shared_ptr<const PDFContinuousBlueprint> makeBlueprint(
@@ -73,6 +75,45 @@ void TestPDFContinuousCoordinateMapper::testStrictHitTestUsesViewportOffset() {
 
     QVERIFY(mapper.hitTestViewport(QPointF(300.0, 20.0)).has_value());
     QVERIFY(!mapper.hitTestViewport(QPointF(300.0, 590.0)).has_value());
+}
+
+void TestPDFContinuousCoordinateMapper::
+    testOriginalTopLeftRectMatchesLegacyComposition() {
+    // The unified projection must stay identical to the former two-step path
+    // so index and conversation snapshots need no migration.
+    for (const int rotation : {0, 90, 180, 270}) {
+        PDFContinuousCoordinateMapper mapper;
+        mapper.setBlueprint(makeBlueprint(rotation));
+        const QRectF stored(40.0, 80.0, 50.0, 30.0);
+        const QRectF unified = mapper.originalTopLeftRectToViewport(0, stored);
+        const QRectF legacy = mapper.pageRectToViewport(
+            0, mapper.originalTopLeftRectToPage(0, stored));
+        QVERIFY2(
+            (unified.topLeft() - legacy.topLeft()).manhattanLength() < 0.0001,
+            qPrintable(QStringLiteral("rotation %1").arg(rotation)));
+        QVERIFY(qAbs(unified.width() - legacy.width()) < 0.0001);
+        QVERIFY(qAbs(unified.height() - legacy.height()) < 0.0001);
+    }
+}
+
+void TestPDFContinuousCoordinateMapper::
+    testStoredEvidenceRectMapsOntoContent() {
+    auto blueprint = makeBlueprint(0);
+    PDFContinuousCoordinateMapper mapper;
+    mapper.setBlueprint(blueprint);
+
+    const QRectF stored(40.0, 80.0, 50.0, 30.0);
+    const QRectF viewport = mapper.originalTopLeftRectToViewport(0, stored);
+    const QPointF contentOrigin =
+        blueprint->pageContentRect(0).topLeft() + stored.topLeft() * 2.0;
+    QVERIFY((viewport.topLeft() - contentOrigin).manhattanLength() < 0.0001);
+    QCOMPARE(viewport.size(), stored.size() * 2.0);
+
+    // Legacy bottom-left callers (annotation hit testing) agree with the
+    // top-left path after one explicit flip.
+    const QRectF flipped(stored.x(), 300.0 - stored.bottom(), stored.width(),
+                         stored.height());
+    QCOMPARE(mapper.pdfRectToViewport(0, flipped), viewport);
 }
 
 QTEST_MAIN(TestPDFContinuousCoordinateMapper)

@@ -10,6 +10,8 @@ public:
     void clear();
     bool isEmpty() const;
     int pageCount() const;
+    // Global document IDs with geometry, in document order.
+    const QVector<int>& laidOutPageIndices() const;
     std::uint64_t revision() const;
 
     void rebuild(const QVector<QSizeF>& originalPageSizes,

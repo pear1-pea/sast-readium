@@ -16,9 +16,10 @@ struct PDFPageGeometry {
 };
 
 enum class PDFLayoutType {
-    Single,  // Single column (default continuous)
-    Spread,  // Two-page spreads, first page optionally solo
-    Grid,    // Multi-column grid
+    Single,      // Single column (default continuous)
+    Spread,      // Two-page spreads, first page optionally solo
+    Grid,        // Multi-column grid
+    SinglePage,  // Only the current document page
 };
 
 enum class PDFVerticalAlignment {
@@ -39,6 +40,8 @@ struct PDFContinuousLayoutOptions {
     PDFVerticalAlignment verticalAlignment = PDFVerticalAlignment::AlignTop;
     int gridColumns = 2;         // Grid: column count
     qreal columnSpacing = 16.0;  // Grid/Spread: inter-column gap
+    int currentPageIndex = -1;   // SinglePage: global document page index
+    qreal viewportHeight = 0.0;  // SinglePage: vertical centering and extent
 };
 
 enum class PageScrollAlignment {

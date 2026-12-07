@@ -35,6 +35,8 @@ struct PDFViewerPosition {
     int rotation = 0;
     QPointF pagePoint;  // single-page anchor in page points, top-left origin
     PDFViewMode mode = PDFViewMode::SinglePage;
+    bool hasPagePoint = false;
+    ZoomType zoomType = ZoomType::FixedValue;
 };
 
 class PDFViewer : public QWidget {
@@ -182,7 +184,7 @@ private slots:
     // 搜索相关槽函数
     void onSearchRequested(const QString& query, const SearchOptions& options);
     void onSearchResultSelected(const SearchResult& result);
-    void onNavigateToSearchResult(int pageNumber, const QRectF& rect);
+    void onNavigateToSearchResult(int pageNumber);
 
 private:
     struct Private;

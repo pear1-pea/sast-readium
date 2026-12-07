@@ -2,28 +2,69 @@
 
 #include <QtGlobal>
 
+#include <utils/PDFPageCoordinateTransform.h>
 #include <algorithm>
-#include <cmath>
 #include <limits>
 
 void PDFContinuousLayout::clear() {
     m_pages.clear();
+    m_laidOutPageIndices.clear();
+    m_documentPageCount = 0;
     m_documentSize = QSizeF();
 }
 
 bool PDFContinuousLayout::isEmpty() const { return m_pages.isEmpty(); }
 
-int PDFContinuousLayout::pageCount() const { return m_pages.size(); }
+int PDFContinuousLayout::pageCount() const { return m_documentPageCount; }
+
+const QVector<int>& PDFContinuousLayout::laidOutPageIndices() const {
+    return m_laidOutPageIndices;
+}
 
 void PDFContinuousLayout::rebuild(const QVector<QSizeF>& originalPageSizes,
                                   const PDFContinuousLayoutOptions& options) {
+    clear();
     m_options = options;
-    m_options.rotation = normalizeRotation(options.rotation);
-    m_pages.clear();
+    const auto rotation =
+        pdf::coord::readerRotationFromDegrees(options.rotation);
+    m_options.rotation = static_cast<int>(rotation);
 
     const int pageCount = originalPageSizes.size();
+    m_documentPageCount = pageCount;
+    const auto scaledSize = [rotation,
+                             zoom = m_options.zoom](const QSizeF& size) {
+        return pdf::coord::rotatedPageSizePt({size, rotation}) * zoom;
+    };
+
+    if (m_options.layoutType == PDFLayoutType::SinglePage) {
+        m_documentSize = QSizeF(std::max(qreal(0.0), m_options.viewportWidth),
+                                std::max(qreal(0.0), m_options.viewportHeight));
+        const int pageIndex = m_options.currentPageIndex;
+        if (pageIndex < 0 || pageIndex >= pageCount) {
+            return;
+        }
+
+        const QSizeF& original = originalPageSizes.at(pageIndex);
+        const QSizeF scaled = scaledSize(original);
+        const QMarginsF& margins = m_options.documentMargins;
+        const qreal paddedWidth =
+            margins.left() + scaled.width() + margins.right();
+        const qreal paddedHeight =
+            margins.top() + scaled.height() + margins.bottom();
+        m_documentSize.setWidth(std::max(m_documentSize.width(), paddedWidth));
+        m_documentSize.setHeight(
+            std::max(m_documentSize.height(), paddedHeight));
+        const qreal x =
+            margins.left() + (m_documentSize.width() - paddedWidth) / 2.0;
+        const qreal y =
+            margins.top() + (m_documentSize.height() - paddedHeight) / 2.0;
+        const QRectF pageRect(QPointF(x, y), scaled);
+        m_pages.push_back({pageIndex, original, pageRect, pageRect});
+        m_laidOutPageIndices.push_back(pageIndex);
+        return;
+    }
+
     if (pageCount == 0) {
-        m_documentSize = QSizeF();
         return;
     }
 
@@ -31,9 +72,7 @@ void PDFContinuousLayout::rebuild(const QVector<QSizeF>& originalPageSizes,
     QVector<QSizeF> scaledSizes;
     scaledSizes.reserve(pageCount);
     for (const QSizeF& originalSize : originalPageSizes) {
-        const QSizeF rotated = rotatedSize(originalSize, m_options.rotation);
-        const QSizeF scaled(rotated.width() * m_options.zoom,
-                            rotated.height() * m_options.zoom);
+        const QSizeF scaled = scaledSize(originalSize);
         scaledSizes.push_back(scaled);
         maxPageWidth = std::max(maxPageWidth, scaled.width());
     }
@@ -62,6 +101,7 @@ void PDFContinuousLayout::rebuild(const QVector<QSizeF>& originalPageSizes,
                                 m_options.documentMargins.right();
 
     m_pages.resize(pageCount);
+    m_laidOutPageIndices.reserve(pageCount);
 
     qreal y = m_options.documentMargins.top();
     for (int r = 0; r < rows.size(); ++r) {
@@ -107,6 +147,7 @@ void PDFContinuousLayout::rebuild(const QVector<QSizeF>& originalPageSizes,
             geometry.pageRect = QRectF(QPointF(x, pageY), scaled);
             geometry.contentRect = geometry.pageRect;
             m_pages[idx] = geometry;
+            m_laidOutPageIndices.push_back(idx);
 
             x += scaled.width() + m_options.columnSpacing;
         }
@@ -169,6 +210,8 @@ QVector<QVector<int>> PDFContinuousLayout::buildRows(
             }
             break;
         }
+        case PDFLayoutType::SinglePage:
+            break;
         case PDFLayoutType::Single:
         default:
             for (int i = 0; i < pageCount; ++i) {
@@ -191,6 +234,12 @@ qreal PDFContinuousLayout::documentHeight() const {
 }
 
 const PDFPageGeometry* PDFContinuousLayout::pageGeometry(int pageIndex) const {
+    if (m_options.layoutType == PDFLayoutType::SinglePage) {
+        if (m_pages.isEmpty() || m_pages.front().pageIndex != pageIndex) {
+            return nullptr;
+        }
+        return &m_pages.front();
+    }
     if (pageIndex < 0 || pageIndex >= m_pages.size()) {
         return nullptr;
     }
@@ -226,11 +275,10 @@ int PDFContinuousLayout::pageAt(const QPointF& documentPoint) const {
                    : -1;
     }
 
-    // Multi-row layouts (spread/grid) can share row Y ranges and, with
-    // vertical alignment, break top-monotonicity — scan directly.
-    for (const PDFPageGeometry& geometry : m_pages) {
-        if (geometry.contentRect.contains(documentPoint)) {
-            return geometry.pageIndex;
+    // Spread/grid pages may share row Y ranges; single-page IDs may be sparse.
+    for (const int pageIndex : laidOutPageIndices()) {
+        if (pageGeometry(pageIndex)->contentRect.contains(documentPoint)) {
+            return pageIndex;
         }
     }
     return -1;
@@ -292,8 +340,8 @@ int PDFContinuousLayout::currentPageForViewport(const QRectF& viewportRect,
         return strictPage;
     }
 
-    if (previousPage >= 0 && previousPage < m_pages.size()) {
-        const QRectF previousRect = m_pages[previousPage].contentRect.adjusted(
+    if (const PDFPageGeometry* previous = pageGeometry(previousPage)) {
+        const QRectF previousRect = previous->contentRect.adjusted(
             0.0, -hysteresisPx, 0.0, hysteresisPx);
         if (previousRect.contains(center)) {
             return previousPage;
@@ -330,8 +378,8 @@ PDFViewportAnchor PDFContinuousLayout::captureAnchor(
 
     const QPointF documentPoint = documentViewportRect.center();
     int pageIndex = preferredPage;
-    if (pageIndex < 0 || pageIndex >= m_pages.size() ||
-        !m_pages[pageIndex].contentRect.contains(documentPoint)) {
+    const PDFPageGeometry* preferred = pageGeometry(pageIndex);
+    if (!preferred || !preferred->contentRect.contains(documentPoint)) {
         pageIndex = pageAt(documentPoint);
     }
     if (pageIndex < 0) {
@@ -360,40 +408,21 @@ qreal PDFContinuousLayout::restoreAnchorOffset(const PDFViewportAnchor& anchor,
     return qBound(qreal(0.0), offset, maxOffset);
 }
 
-int PDFContinuousLayout::normalizeRotation(int rotation) {
-    int normalized = rotation % 360;
-    if (normalized < 0) {
-        normalized += 360;
-    }
-    return normalized;
-}
-
-QSizeF PDFContinuousLayout::rotatedSize(const QSizeF& size, int rotation) {
-    const int normalized = normalizeRotation(rotation);
-    if (normalized == 90 || normalized == 270) {
-        return QSizeF(size.height(), size.width());
-    }
-    return size;
-}
-
 int PDFContinuousLayout::nearestPageByY(qreal documentY) const {
-    if (m_pages.isEmpty()) {
-        return -1;
-    }
-
-    int bestPage = 0;
+    int bestPage = -1;
     qreal bestDistance = std::numeric_limits<qreal>::max();
-    for (const PDFPageGeometry& geometry : m_pages) {
+    for (const int pageIndex : laidOutPageIndices()) {
+        const QRectF& rect = pageGeometry(pageIndex)->contentRect;
         qreal distance = 0.0;
-        if (documentY < geometry.contentRect.top()) {
-            distance = geometry.contentRect.top() - documentY;
-        } else if (documentY > geometry.contentRect.bottom()) {
-            distance = documentY - geometry.contentRect.bottom();
+        if (documentY < rect.top()) {
+            distance = rect.top() - documentY;
+        } else if (documentY > rect.bottom()) {
+            distance = documentY - rect.bottom();
         }
 
         if (distance < bestDistance) {
             bestDistance = distance;
-            bestPage = geometry.pageIndex;
+            bestPage = pageIndex;
         }
     }
     return bestPage;

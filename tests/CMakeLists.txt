@@ -76,6 +76,7 @@ function(create_integration_test TEST_NAME TEST_SOURCE)
         ../app/model/AsyncDocumentLoader.cpp
         ../app/managers/StyleManager.cpp
         ../app/ui/widgets/SearchWidget.cpp
+        ../app/utils/PDFPageCoordinateTransform.cpp
         ../app/utils/Logger.cpp
         ../app/utils/QtSpdlogBridge.cpp
         ../app/utils/LoggingManager.cpp
@@ -234,7 +235,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_continuous_blueprint.cpp)
         unit/test_pdf_continuous_blueprint.cpp)
     target_sources(test_pdf_continuous_blueprint PRIVATE
         ../app/ui/continuous/PDFContinuousLayout.cpp
-        ../app/ui/continuous/PDFContinuousBlueprint.cpp)
+        ../app/ui/continuous/PDFContinuousBlueprint.cpp
+        ../app/utils/PDFPageCoordinateTransform.cpp)
 endif()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_continuous_coordinate_mapper.cpp)
@@ -243,7 +245,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_continuous_coordinate_mapper
     target_sources(test_pdf_continuous_coordinate_mapper PRIVATE
         ../app/ui/continuous/PDFContinuousLayout.cpp
         ../app/ui/continuous/PDFContinuousBlueprint.cpp
-        ../app/ui/continuous/PDFContinuousCoordinateMapper.cpp)
+        ../app/ui/continuous/PDFContinuousCoordinateMapper.cpp
+        ../app/utils/PDFPageCoordinateTransform.cpp)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_page_coordinate_transform.cpp)
+    create_unit_test(test_pdf_page_coordinate_transform
+        unit/test_pdf_page_coordinate_transform.cpp)
+    target_sources(test_pdf_page_coordinate_transform PRIVATE
+        ../app/utils/PDFPageCoordinateTransform.cpp)
 endif()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/unit/test_pdf_continuous_render_scheduler.cpp)

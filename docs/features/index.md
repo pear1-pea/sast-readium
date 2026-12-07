@@ -17,6 +17,12 @@ Local document evidence search with optional Ollama embeddings and chat:
 - Optional local answer generation with validated page citations
 - Persistent index with explicit clearing and privacy notes
 
+### [Page Overlay Coordinate Unification RFC](pdf-page-coordinate-unification-rfc.md)
+
+Approved contract for one shared page-space geometry, the removal of the search
+projection, and moving single-page rendering onto the continuous canvas behind
+`viewer.unifiedSinglePageBackend`.
+
 ### [Single-page View Design](single-page-view-design.md)
 
 Behavioral expectations, corner cases, execution flows, data constraints, and an

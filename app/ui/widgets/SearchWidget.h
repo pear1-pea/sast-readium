@@ -42,7 +42,7 @@ public:
 signals:
     void searchRequested(const QString& query, const SearchOptions& options);
     void resultSelected(const SearchResult& result);
-    void navigateToResult(int pageNumber, const QRectF& rect);
+    void navigateToResult(int pageNumber);
     void searchClosed();
     void searchCleared();
 

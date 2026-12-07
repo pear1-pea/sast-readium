@@ -1,6 +1,33 @@
 #include "PDFContinuousCoordinateMapper.h"
 
-#include <algorithm>
+#include "utils/PDFPageCoordinateTransform.h"
+
+namespace {
+using namespace pdf::coord;
+
+PageMetrics pageMetrics(const PDFPageGeometry& geometry,
+                        const PDFContinuousBlueprint& blueprint) {
+    return {geometry.originalSize,
+            readerRotationFromDegrees(blueprint.layoutOptions().rotation)};
+}
+
+QRectF localDrawingRect(const PDFPageGeometry& geometry) {
+    return {QPointF(), geometry.contentRect.size()};
+}
+
+// Legacy PDF-space helpers use the bottom-left origin, unlike Poppler search.
+QPointF flipPageY(const QPointF& point, const QSizeF& pageSize) {
+    return {point.x(), pageSize.height() - point.y()};
+}
+
+QRectF flipPageY(const QRectF& rect, const QSizeF& pageSize) {
+    if (rect.isEmpty()) {
+        return {};
+    }
+    return {flipPageY(rect.bottomLeft(), pageSize), rect.size()};
+}
+
+}  // namespace
 
 void PDFContinuousCoordinateMapper::setBlueprint(
     std::shared_ptr<const PDFContinuousBlueprint> blueprint) {
@@ -37,196 +64,166 @@ const PDFPageGeometry* PDFContinuousCoordinateMapper::geometryForPage(
 QPointF PDFContinuousCoordinateMapper::pageToOriginalTopLeft(
     int pageIndex, const QPointF& point) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty() || !m_blueprint) {
-        return QPointF();
+    if (!geometry) {
+        return {};
     }
-    const auto options = m_blueprint->layoutOptions();
-    const QPointF unscaled = point / options.zoom;
-    return rotateToOriginal(unscaled, geometry->originalSize,
-                            normalizeRotation(options.rotation));
+    return viewportToPage(ViewportPointPx{point},
+                          pageMetrics(*geometry, *m_blueprint),
+                          localDrawingRect(*geometry))
+        .value;
 }
 
 QPointF PDFContinuousCoordinateMapper::originalTopLeftToPage(
     int pageIndex, const QPointF& point) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty() || !m_blueprint) {
-        return QPointF();
+    if (!geometry) {
+        return {};
     }
-    const auto options = m_blueprint->layoutOptions();
-    return rotateFromOriginal(point, geometry->originalSize,
-                              normalizeRotation(options.rotation)) *
-           options.zoom;
+    return pageToViewport(PagePointPt{point},
+                          pageMetrics(*geometry, *m_blueprint),
+                          localDrawingRect(*geometry))
+        .value;
 }
 
 QPointF PDFContinuousCoordinateMapper::pageToPdf(int pageIndex,
                                                  const QPointF& point) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry) {
-        return QPointF();
+    if (!geometry || geometry->originalSize.isEmpty()) {
+        return {};
     }
-    const QPointF original = pageToOriginalTopLeft(pageIndex, point);
-    return {original.x(), geometry->originalSize.height() - original.y()};
+    return flipPageY(pageToOriginalTopLeft(pageIndex, point),
+                     geometry->originalSize);
 }
 
 QPointF PDFContinuousCoordinateMapper::pdfToPage(int pageIndex,
                                                  const QPointF& point) const {
     const auto* geometry = geometryForPage(pageIndex);
     if (!geometry) {
-        return QPointF();
+        return {};
     }
-    return originalTopLeftToPage(
-        pageIndex,
-        QPointF(point.x(), geometry->originalSize.height() - point.y()));
+    return originalTopLeftToPage(pageIndex,
+                                 flipPageY(point, geometry->originalSize));
 }
 
 QRectF PDFContinuousCoordinateMapper::pageRectToPdf(int pageIndex,
                                                     const QRectF& rect) const {
-    return mapRect(rect, [this, pageIndex](const QPointF& point) {
-        return pageToPdf(pageIndex, point);
-    });
+    const auto* geometry = geometryForPage(pageIndex);
+    if (!geometry) {
+        return {};
+    }
+    return flipPageY(pageRectToOriginalTopLeft(pageIndex, rect),
+                     geometry->originalSize);
 }
 
 QRectF PDFContinuousCoordinateMapper::pdfRectToNormalizedOriginal(
     int pageIndex, const QRectF& rect) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty()) {
-        return QRectF();
+    if (!geometry) {
+        return {};
     }
-    const QRectF pageRect =
-        mapRect(rect, [this, pageIndex](const QPointF& point) {
-            return pdfToPage(pageIndex, point);
-        });
-    return pageRectToNormalizedOriginal(pageIndex, pageRect);
+    return originalTopLeftRectToNormalized(
+        pageIndex, flipPageY(rect, geometry->originalSize));
 }
 
 QRectF PDFContinuousCoordinateMapper::pageRectToOriginalTopLeft(
     int pageIndex, const QRectF& rect) const {
-    return mapRect(rect, [this, pageIndex](const QPointF& point) {
-        return pageToOriginalTopLeft(pageIndex, point);
-    });
+    const auto* geometry = geometryForPage(pageIndex);
+    if (!geometry) {
+        return {};
+    }
+    return viewportToPage(ViewportRectPx{rect},
+                          pageMetrics(*geometry, *m_blueprint),
+                          localDrawingRect(*geometry))
+        .value;
 }
 
 QRectF PDFContinuousCoordinateMapper::originalTopLeftRectToPage(
     int pageIndex, const QRectF& rect) const {
-    return mapRect(rect, [this, pageIndex](const QPointF& point) {
-        return originalTopLeftToPage(pageIndex, point);
-    });
+    const auto* geometry = geometryForPage(pageIndex);
+    if (!geometry) {
+        return {};
+    }
+    return pageToViewport(PageRectPt{rect},
+                          pageMetrics(*geometry, *m_blueprint),
+                          localDrawingRect(*geometry))
+        .value;
 }
 
 QRectF PDFContinuousCoordinateMapper::originalTopLeftRectToNormalized(
     int pageIndex, const QRectF& rect) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty()) {
-        return QRectF();
+    if (!geometry) {
+        return {};
     }
-    const QSizeF size = geometry->originalSize;
-    return QRectF(rect.x() / size.width(), rect.y() / size.height(),
-                  rect.width() / size.width(), rect.height() / size.height());
+    return pageToNormalized(PageRectPt{rect},
+                            pageMetrics(*geometry, *m_blueprint))
+        .value;
+}
+
+QRectF PDFContinuousCoordinateMapper::originalTopLeftRectToViewport(
+    int pageIndex, const QRectF& rect) const {
+    const auto* geometry = geometryForPage(pageIndex);
+    if (!geometry) {
+        return {};
+    }
+    const QRectF drawingRect(
+        documentToViewport(geometry->contentRect.topLeft()),
+        geometry->contentRect.size());
+    return pageToViewport(PageRectPt{rect},
+                          pageMetrics(*geometry, *m_blueprint), drawingRect)
+        .value;
 }
 
 QRectF PDFContinuousCoordinateMapper::pageRectToViewport(
     int pageIndex, const QRectF& rect) const {
     const auto* geometry = geometryForPage(pageIndex);
     if (!geometry) {
-        return QRectF();
+        return {};
     }
-    return QRectF(
+    return {
         documentToViewport(geometry->contentRect.topLeft() + rect.topLeft()),
-        rect.size());
+        rect.size()};
 }
 
 QRectF PDFContinuousCoordinateMapper::pdfRectToViewport(
     int pageIndex, const QRectF& rect) const {
     const auto* geometry = geometryForPage(pageIndex);
     if (!geometry) {
-        return QRectF();
+        return {};
     }
-    return pageRectToViewport(
-        pageIndex, mapRect(rect, [this, pageIndex](const QPointF& point) {
-            return pdfToPage(pageIndex, point);
-        }));
+    return originalTopLeftRectToViewport(
+        pageIndex, flipPageY(rect, geometry->originalSize));
+}
+
+QPointF PDFContinuousCoordinateMapper::normalizedOriginalPointToViewport(
+    int pageIndex, const QPointF& point) const {
+    const auto* geometry = geometryForPage(pageIndex);
+    if (!geometry) {
+        return {};
+    }
+    const auto metrics = pageMetrics(*geometry, *m_blueprint);
+    const QRectF drawingRect(
+        documentToViewport(geometry->contentRect.topLeft()),
+        geometry->contentRect.size());
+    return pageToViewport(normalizedToPage(NormalizedPagePoint{point}, metrics),
+                          metrics, drawingRect)
+        .value;
 }
 
 QRectF PDFContinuousCoordinateMapper::normalizedOriginalRectToPage(
     int pageIndex, const QRectF& rect) const {
     const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty()) {
-        return QRectF();
+    if (!geometry) {
+        return {};
     }
-    const QSizeF size = geometry->originalSize;
-    const QRectF original(rect.x() * size.width(), rect.y() * size.height(),
-                          rect.width() * size.width(),
-                          rect.height() * size.height());
-    return mapRect(original, [this, pageIndex](const QPointF& point) {
-        return originalTopLeftToPage(pageIndex, point);
-    });
+    const auto metrics = pageMetrics(*geometry, *m_blueprint);
+    return pageToViewport(normalizedToPage(NormalizedPageRect{rect}, metrics),
+                          metrics, localDrawingRect(*geometry))
+        .value;
 }
 
 QRectF PDFContinuousCoordinateMapper::pageRectToNormalizedOriginal(
     int pageIndex, const QRectF& rect) const {
-    const auto* geometry = geometryForPage(pageIndex);
-    if (!geometry || geometry->originalSize.isEmpty()) {
-        return QRectF();
-    }
-    const QRectF original = pageRectToOriginalTopLeft(pageIndex, rect);
-    const QSizeF size = geometry->originalSize;
-    return QRectF(original.x() / size.width(), original.y() / size.height(),
-                  original.width() / size.width(),
-                  original.height() / size.height());
-}
-
-int PDFContinuousCoordinateMapper::normalizeRotation(int rotation) {
-    rotation %= 360;
-    return rotation < 0 ? rotation + 360 : rotation;
-}
-
-QPointF PDFContinuousCoordinateMapper::rotateToOriginal(const QPointF& point,
-                                                        const QSizeF& size,
-                                                        int rotation) {
-    switch (rotation) {
-        case 90:
-            return {point.y(), size.height() - point.x()};
-        case 180:
-            return {size.width() - point.x(), size.height() - point.y()};
-        case 270:
-            return {size.width() - point.y(), point.x()};
-        default:
-            return point;
-    }
-}
-
-QPointF PDFContinuousCoordinateMapper::rotateFromOriginal(const QPointF& point,
-                                                          const QSizeF& size,
-                                                          int rotation) {
-    switch (rotation) {
-        case 90:
-            return {size.height() - point.y(), point.x()};
-        case 180:
-            return {size.width() - point.x(), size.height() - point.y()};
-        case 270:
-            return {point.y(), size.width() - point.x()};
-        default:
-            return point;
-    }
-}
-
-QRectF PDFContinuousCoordinateMapper::mapRect(
-    const QRectF& rect, const std::function<QPointF(const QPointF&)>& map) {
-    if (rect.isEmpty()) {
-        return QRectF();
-    }
-    const QVector<QPointF> points{map(rect.topLeft()), map(rect.topRight()),
-                                  map(rect.bottomLeft()),
-                                  map(rect.bottomRight())};
-    qreal left = points.first().x();
-    qreal right = left;
-    qreal top = points.first().y();
-    qreal bottom = top;
-    for (const QPointF& point : points) {
-        left = std::min(left, point.x());
-        right = std::max(right, point.x());
-        top = std::min(top, point.y());
-        bottom = std::max(bottom, point.y());
-    }
-    return QRectF(QPointF(left, top), QPointF(right, bottom));
+    return originalTopLeftRectToNormalized(
+        pageIndex, pageRectToOriginalTopLeft(pageIndex, rect));
 }

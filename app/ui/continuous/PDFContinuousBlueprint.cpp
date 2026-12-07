@@ -9,6 +9,10 @@ bool PDFContinuousBlueprint::isEmpty() const { return m_layout.isEmpty(); }
 
 int PDFContinuousBlueprint::pageCount() const { return m_layout.pageCount(); }
 
+const QVector<int>& PDFContinuousBlueprint::laidOutPageIndices() const {
+    return m_layout.laidOutPageIndices();
+}
+
 std::uint64_t PDFContinuousBlueprint::revision() const { return m_revision; }
 
 void PDFContinuousBlueprint::rebuild(
