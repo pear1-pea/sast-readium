@@ -18,6 +18,7 @@
 #include "../viewer/PDFRenderCache.h"
 #include "model/SearchModel.h"
 #include "rag/domain/EvidenceHighlightRequest.h"
+#include "utils/PDFPageCoordinateTransform.h"
 
 class QMouseEvent;
 class QPaintEvent;
@@ -110,6 +111,7 @@ private:
 
     FrameKey targetFrameKey() const;
     bool committedMatchesTarget() const;
+    pdf::coord::PageMetrics pageMetrics() const;
     QSizeF rotatedPageSize() const;
     QSizeF logicalPageSize() const;
     QSize roundedLogicalSize() const;
@@ -117,7 +119,6 @@ private:
     QPointF pageToWidgetPoint(const QPointF& pagePoint) const;
     QPointF widgetToPagePoint(const QPointF& widgetPoint) const;
     QRectF pageRectToWidget(const QRectF& pageRect) const;
-    QRectF widgetRectToPage(const QRectF& widgetRect) const;
     QRectF selectionPageRect() const;
 
     void scheduleRender();
@@ -129,7 +130,6 @@ private:
     // Helper methods for highlighting
     void drawSearchHighlights(QPainter& painter);
     void drawEvidenceHighlights(QPainter& painter);
-    void updateSearchResultCoordinates();
     QString selectedText() const;
 
     std::unique_ptr<Poppler::Page> m_page;

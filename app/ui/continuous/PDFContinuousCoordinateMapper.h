@@ -3,7 +3,6 @@
 #include <QPointF>
 #include <QRectF>
 
-#include <functional>
 #include <memory>
 #include <optional>
 
@@ -28,8 +27,12 @@ public:
     QRectF originalTopLeftRectToNormalized(int pageIndex,
                                            const QRectF& rect) const;
     QRectF originalTopLeftRectToPage(int pageIndex, const QRectF& rect) const;
+    QRectF originalTopLeftRectToViewport(int pageIndex,
+                                         const QRectF& rect) const;
     QRectF pageRectToViewport(int pageIndex, const QRectF& rect) const;
     QRectF pdfRectToViewport(int pageIndex, const QRectF& rect) const;
+    QPointF normalizedOriginalPointToViewport(int pageIndex,
+                                              const QPointF& point) const;
     QRectF normalizedOriginalRectToPage(int pageIndex,
                                         const QRectF& rect) const;
     QRectF pageRectToNormalizedOriginal(int pageIndex,
@@ -37,13 +40,6 @@ public:
 
 private:
     const PDFPageGeometry* geometryForPage(int pageIndex) const;
-    static int normalizeRotation(int rotation);
-    static QPointF rotateToOriginal(const QPointF& point, const QSizeF& size,
-                                    int rotation);
-    static QPointF rotateFromOriginal(const QPointF& point, const QSizeF& size,
-                                      int rotation);
-    static QRectF mapRect(const QRectF& rect,
-                          const std::function<QPointF(const QPointF&)>& map);
 
     std::shared_ptr<const PDFContinuousBlueprint> m_blueprint;
     QPointF m_contentOffset;

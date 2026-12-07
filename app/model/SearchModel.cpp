@@ -1,15 +1,8 @@
 #include "SearchModel.h"
-#include <QDebug>
-// #include <QtConcurrent> // Not available in this setup
-#include <QApplication>
-#include <QPointF>
+
 #include <QRectF>
 #include <QRegularExpression>
-#include <QSize>
-#include <QSizeF>
-#include <QTransform>
 #include <QtGlobal>
-#include <cmath>
 
 namespace {
 
@@ -22,24 +15,6 @@ Poppler::Page::SearchFlags searchFlagsFor(const SearchOptions& options) {
         flags |= Poppler::Page::WholeWords;
     }
     return flags;
-}
-
-QRectF popplerRectToPdfCoordinates(const QRectF& rect, const QSizeF& pageSize) {
-    if (rect.isEmpty() || pageSize.isEmpty()) {
-        return QRectF();
-    }
-    return QRectF(rect.left(), pageSize.height() - rect.bottom(), rect.width(),
-                  rect.height());
-}
-
-QList<QRectF> popplerRectsToPdfCoordinates(const QList<QRectF>& rects,
-                                           const QSizeF& pageSize) {
-    QList<QRectF> pdfRects;
-    pdfRects.reserve(rects.size());
-    for (const QRectF& rect : rects) {
-        pdfRects.append(popplerRectToPdfCoordinates(rect, pageSize));
-    }
-    return pdfRects;
 }
 
 }  // namespace
@@ -132,6 +107,7 @@ void SearchModel::startSearch(std::shared_ptr<Poppler::Document> document,
     // Start search (synchronous for now)
     performSearch();
     m_isSearching = false;
+    emit resultsUpdated(m_searchResults);
     emit searchFinished(m_searchResults.size());
 }
 
@@ -155,8 +131,10 @@ void SearchModel::startRealTimeSearch(
 }
 
 void SearchModel::clearResults() {
+    m_realTimeSearchTimer->stop();
     beginResetModel();
     m_results.clear();
+    m_searchResults.clear();
     m_currentResultIndex = -1;
     endResetModel();
     emit resultsCleared();
@@ -226,6 +204,7 @@ void SearchModel::onSearchFinished() {
         }
 
         m_isSearching = false;
+        emit resultsUpdated(m_results);
         emit searchFinished(m_results.size());
 
     } catch (const std::exception& e) {
@@ -243,7 +222,7 @@ void SearchModel::performSearch() {
 
     const int pageCount = m_document->numPages();
 
-    for (int i = 0; i < pageCount && !m_searchFuture.isCanceled(); ++i) {
+    for (int i = 0; i < pageCount; ++i) {
         std::unique_ptr<Poppler::Page> page(m_document->page(i));
         if (page) {
             QList<SearchResult> pageResults =
@@ -292,8 +271,7 @@ QList<SearchResult> SearchModel::searchPlainTextInPage(
     const QString& pageText, const SearchOptions& options) {
     QList<SearchResult> results;
 
-    const QList<QRectF> rects = popplerRectsToPdfCoordinates(
-        page->search(query, searchFlagsFor(options)), page->pageSizeF());
+    const QList<QRectF> rects = page->search(query, searchFlagsFor(options));
     if (rects.isEmpty()) {
         return results;
     }
@@ -349,8 +327,7 @@ QList<SearchResult> SearchModel::searchRegexInPage(
         QString context = extractContext(pageText, startPos, length);
 
         // Get bounding rectangle for the matched text
-        const QList<QRectF> rects = popplerRectsToPdfCoordinates(
-            page->search(matchedText), page->pageSizeF());
+        const QList<QRectF> rects = page->search(matchedText);
         const QRectF boundingRect = rects.isEmpty() ? QRectF() : rects.first();
 
         SearchResult result(pageNumber, matchedText, context, boundingRect,
@@ -421,6 +398,7 @@ void SearchModel::performRealTimeSearch() {
             // Emit progress and partial results for real-time feedback
             emit realTimeSearchProgress(i + 1, pageCount);
             if (!allResults.isEmpty()) {
+                emit resultsUpdated(allResults);
                 emit realTimeResultsUpdated(allResults);
             }
 
@@ -438,56 +416,4 @@ void SearchModel::performRealTimeSearch() {
     endResetModel();
 
     emit searchFinished(allResults.size());
-}
-
-// SearchResult coordinate transformation implementation
-void SearchResult::transformToWidgetCoordinates(double scaleFactor,
-                                                int rotation,
-                                                const QSizeF& pageSize,
-                                                const QSize& widgetSize) {
-    if (boundingRect.isEmpty()) {
-        widgetRect = QRectF();
-        return;
-    }
-
-    const QSizeF rotatedPageSize =
-        (rotation == 90 || rotation == 270)
-            ? QSizeF(pageSize.height(), pageSize.width())
-            : pageSize;
-    const double scaleX = widgetSize.width() / rotatedPageSize.width();
-    const double scaleY = widgetSize.height() / rotatedPageSize.height();
-    Q_UNUSED(scaleFactor)
-    const double uniformScale = qMin(scaleX, scaleY);
-    const QPointF offset(
-        (widgetSize.width() - rotatedPageSize.width() * uniformScale) / 2.0,
-        (widgetSize.height() - rotatedPageSize.height() * uniformScale) / 2.0);
-
-    QTransform transform;
-    switch (rotation) {
-        case 90:
-            transform.translate(pageSize.height(), 0.0);
-            transform.rotate(90);
-            break;
-        case 180:
-            transform.translate(pageSize.width(), pageSize.height());
-            transform.rotate(180);
-            break;
-        case 270:
-            transform.translate(0.0, pageSize.width());
-            transform.rotate(270);
-            break;
-        default:
-            break;
-    }
-
-    QRectF qtRect(boundingRect.left(),
-                  pageSize.height() - boundingRect.bottom(),
-                  boundingRect.width(), boundingRect.height());
-    if (rotation != 0) {
-        qtRect = transform.mapRect(qtRect);
-    }
-    widgetRect =
-        QRectF(qtRect.left() * uniformScale + offset.x(),
-               qtRect.top() * uniformScale + offset.y(),
-               qtRect.width() * uniformScale, qtRect.height() * uniformScale);
 }

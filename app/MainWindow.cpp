@@ -316,8 +316,7 @@ void MainWindow::initConnection() {
                         viewWidget->clearEvidenceHighlights();
                     }
                     if (documentChanged) {
-                        m_returnPage = -1;
-                        m_returnOffsetY = 0.0;
+                        m_returnPosition.reset();
                         askWidget->setReturnToPositionAvailable(false);
                     }
                     askWidget->setDocumentContext(snapshot.key);
@@ -393,12 +392,9 @@ void MainWindow::initConnection() {
         connect(
             m_ragCoordinator, &Rag::RagDocumentCoordinator::citationReady, this,
             [this, askWidget](const Rag::RagEvidence& evidence) {
-                if (viewWidget && m_returnPage < 0) {
+                if (viewWidget && !m_returnPosition) {
                     if (PDFViewer* viewer = viewWidget->getCurrentViewer()) {
-                        const PDFViewerPosition position =
-                            viewer->captureViewport();
-                        m_returnPage = position.page;
-                        m_returnOffsetY = position.offsetY;
+                        m_returnPosition = viewer->captureViewport();
                         askWidget->setReturnToPositionAvailable(true);
                     }
                 }
@@ -434,18 +430,15 @@ void MainWindow::initConnection() {
                 m_ragCoordinator, &Rag::RagDocumentCoordinator::retryQuery);
         connect(askWidget, &Rag::AskPdfWidget::returnToPositionRequested, this,
                 [this, askWidget]() {
-                    if (m_returnPage < 0 || !viewWidget) {
+                    if (!m_returnPosition || !viewWidget) {
                         return;
                     }
+                    const PDFViewerPosition position = *m_returnPosition;
+                    m_returnPosition.reset();
                     if (PDFViewer* viewer = viewWidget->getCurrentViewer()) {
-                        PDFViewerPosition position;
-                        position.page = m_returnPage;
-                        position.offsetY = m_returnOffsetY;
                         viewer->restoreViewport(position);
                         viewer->clearEvidenceHighlights();
                     }
-                    m_returnPage = -1;
-                    m_returnOffsetY = 0.0;
                     askWidget->setReturnToPositionAvailable(false);
                 });
         connect(

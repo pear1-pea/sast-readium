@@ -89,9 +89,9 @@ Ctrl+滚轮：控件按符号计算倍率 → `setScaleFactor` → `scaleChanged
 
 ### F5 高亮与模式/位置恢复（S14、S20）
 
-现状：搜索结果按页筛选 → `setSearchResults` → `transformToWidgetCoordinates` → 绘制；搜索原始矩形为左下原点，证据矩形使用左上原点，二者不能直接互换。`onNavigateToSearchResult(page, rect)` 当前只按页导航，未使用 rect 定位页内位置。
+现状（已按坐标统一 RFC 实施）：搜索、证据、选区和注释统一使用 `pdf::coord` 的规范页面空间；`SearchModel` 直接保留 Poppler `search()` 的左上原点矩形，绘制时经 `PDFPageCoordinateTransform` 投影。`navigateToResult` 只携带页号。
 
-`captureViewport/restoreViewport` 当前仅连续模式处理 offsetY，单页没有保存横纵滚动锚点；结构中也没有 rotation、文档身份或页内坐标。
+`captureViewport/restoreViewport` 在画布后端保存页内点与双轴滚动（`hasPagePoint`），并尝试恢复阅读器旋转；旧单页后端在帧提交后保存页内点。
 
 目标：所有覆盖层先转换到约定的原始页面坐标，再通过 committed frame 的同一变换绘制；高亮与帧一起提交。模式切换保存页面内点和视口相对位置，目标模式几何就绪后恢复，不能只比较页码。
 
@@ -138,7 +138,7 @@ pagePoint = widgetToPage(widgetPoint)
 - 可逆变换往返误差每轴不超过 0.0001pt；最终布局每轴允许 1 个逻辑像素的取整误差。锚点恢复每轴允许 1 个逻辑像素误差，滚动范围裁剪除外。
 - Fit 倍率若受 [0.1,5.0] 限制而无法完整适配，应使用受限倍率并显示必要滚动条，不承诺该尺寸视口内完整容纳。
 - 量化前检查整数范围及溢出，量化后的 DPR 必须大于 0；不能因极小正值或超大有限值产生无效键。
-- 搜索 `SearchResult::boundingRect` 当前为左下原点，证据框为左上原点；进入统一空间时各转换一次，禁止重复翻转 Y。
+- `SearchResult::boundingRect`、证据框、选区和注释现在都进入同一左上原点页面空间；旧 PDF 左下原点转换只保留在 `PDFContinuousCoordinateMapper` 的显式 `pdf*` 兼容接口里。
 
 ### D4 已提交帧、请求与选区（S04、S11–S19）
 
@@ -334,6 +334,6 @@ final_zoom=1.1
 | [ZoomController::setZoom](../../app/controller/ZoomController.cpp) | F3、防抖条件与倍率状态。 |
 | [PDFRenderCache::CacheKey / qHash](../../app/ui/viewer/PDFRenderCache.cpp) | D2、模糊相等与哈希不一致。 |
 | [PDFPrerenderer::requestPrerender / PDFRenderWorker::processRenderQueue](../../app/ui/viewer/PDFPrerenderer.cpp) | 管理队列与worker本地队列、未接通的预取。 |
-| [SearchResult::transformToWidgetCoordinates](../../app/model/SearchModel.cpp) | F5、左下原点转左上原点、旋转与显示矩形。 |
+| [PDFPageCoordinateTransform](../../app/utils/PDFPageCoordinateTransform.cpp) | F5、旋转、归一化与视口投影的共享实现；搜索、证据、选区、注释和单页控件共用。 |
 | [PDFContinuousRenderScheduler](../../app/ui/continuous/PDFContinuousRenderScheduler.cpp) | 可复用的token/generation/并发限制；尚非单页链路。 |
 | [PDFViewerPosition](../../app/ui/viewer/PDFViewer.h) | 当前恢复结构缺少单页锚点与旋转。 |

@@ -45,6 +45,7 @@ public:
     int pendingRequestCount() const;
     int waitingRequestCount() const;
     int inFlightRequestCount() const;
+    qint64 maxInFlightBytes() const { return m_maxInFlightBytes; }
     qint64 reservedBytes() const;
     Statistics statistics() const;
 

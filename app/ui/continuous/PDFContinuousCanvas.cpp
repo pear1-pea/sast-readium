@@ -89,8 +89,17 @@ void PDFContinuousCanvas::setBlueprint(
     m_hoveredLink = nullptr;
     m_hoveredLinkPage = -1;
     m_isSelectingText = false;
-    m_selectionStart.reset();
-    m_selectionEnd.reset();
+    if (!m_blueprint ||
+        (m_selection && !m_blueprint->pageGeometry(m_selection->pageIndex))) {
+        m_selection.reset();
+    }
+    if (!isSinglePageLayout() ||
+        !m_blueprint->pageGeometry(m_activeSinglePageFrame.key.pageIndex)) {
+        m_activeSinglePageFrame = {};
+    }
+    m_isCreatingAnnotation = false;
+    m_annotationStart.reset();
+    m_annotationEnd.reset();
     unsetCursor();
     m_lastVisibleRange = {-1, -1};
     m_lastCurrentPage = -1;
@@ -139,6 +148,7 @@ qreal PDFContinuousCanvas::contentOffsetY() const { return m_contentOffsetY; }
 void PDFContinuousCanvas::setDocument(
     std::shared_ptr<Poppler::Document> document) {
     m_document = std::move(document);
+    m_activeSinglePageFrame = {};
     m_failedRenders.clear();
     m_admittedRefinements.clear();
     m_settleTimer.stop();
@@ -155,8 +165,7 @@ void PDFContinuousCanvas::setDocument(
     m_hoveredLink = nullptr;
     m_hoveredLinkPage = -1;
     m_isSelectingText = false;
-    m_selectionStart.reset();
-    m_selectionEnd.reset();
+    m_selection.reset();
     unsetCursor();
 }
 
@@ -183,6 +192,31 @@ void PDFContinuousCanvas::setRenderScheduler(
                 !m_imageCache || !m_blueprint ||
                 result.request.key.documentToken !=
                     m_renderScheduler->documentToken()) {
+                return;
+            }
+            if (isSinglePageLayout()) {
+                const auto target =
+                    singlePageRasterRequest(devicePixelRatioF());
+                if (result.request.generation != target.generation ||
+                    !(result.request.key == target.key) ||
+                    result.request.targetPixelSize != target.targetPixelSize) {
+                    return;
+                }
+                if (result.success) {
+                    m_activeSinglePageFrame = {result.request.key,
+                                               result.image};
+                    m_imageCache->insert(result.request.key, result.image,
+                                         m_imageCache->maxCostBytes());
+                    emit renderApplied(result.request.key.pageIndex,
+                                       quint64(result.request.generation));
+                } else {
+                    m_failedRenders.insert(result.request.key);
+                    LOG_WARNING(
+                        "[single-page-canvas] render failed page={} error={}",
+                        result.request.key.pageIndex,
+                        result.error.toStdString());
+                }
+                update();
                 return;
             }
             if (!result.success) {
@@ -330,10 +364,94 @@ PDFContinuousRenderRequest PDFContinuousCanvas::rasterRequest(
     return request;
 }
 
+bool PDFContinuousCanvas::isSinglePageLayout() const {
+    return m_blueprint &&
+           m_blueprint->layoutOptions().layoutType == PDFLayoutType::SinglePage;
+}
+
+PDFContinuousRenderRequest PDFContinuousCanvas::singlePageRasterRequest(
+    qreal dpr) const {
+    if (!isSinglePageLayout() || !m_renderScheduler) {
+        return {};
+    }
+    const auto& pages = m_blueprint->laidOutPageIndices();
+    if (pages.isEmpty()) {
+        return {};
+    }
+    const qint64 budget = std::min(PDFContinuousRenderPolicy::singleImageBytes,
+                                   m_renderScheduler->maxInFlightBytes());
+    auto request = rasterRequest(pages.first(), dpr, budget,
+                                 m_blueprint->layoutOptions().zoom * dpr);
+    request.visible = true;
+    return request;
+}
+
+PDFContinuousCachedImage PDFContinuousCanvas::singlePageImage(
+    const PDFContinuousRenderRequest& target, bool allowPreview) const {
+    if (!m_imageCache || target.key.pageIndex < 0) {
+        return {};
+    }
+    const bool samePage =
+        !m_activeSinglePageFrame.image.isNull() &&
+        m_activeSinglePageFrame.key.documentToken == target.key.documentToken &&
+        m_activeSinglePageFrame.key.pageIndex == target.key.pageIndex;
+    const auto satisfies = [&target](const PDFContinuousCachedImage& frame) {
+        return qFuzzyCompare(frame.key.devicePixelRatio,
+                             target.key.devicePixelRatio) &&
+               frame.isSufficient(target.key, target.targetPixelSize);
+    };
+    if (samePage && satisfies(m_activeSinglePageFrame)) {
+        return m_activeSinglePageFrame;
+    }
+    const auto cached =
+        m_imageCache->findCompatible(target.key, target.targetPixelSize);
+    if (satisfies(cached)) {
+        return cached;
+    }
+    return allowPreview ? (samePage ? m_activeSinglePageFrame : cached)
+                        : PDFContinuousCachedImage{};
+}
+
+void PDFContinuousCanvas::setSinglePageTargetZoom(double zoom) {
+    m_singlePageTargetZoom = zoom;
+}
+
+bool PDFContinuousCanvas::isSinglePageFrameReady() const {
+    return isSinglePageLayout() && m_renderingEnabled && !m_suspended &&
+           (!m_singlePageTargetZoom ||
+            qFuzzyCompare(*m_singlePageTargetZoom,
+                          m_blueprint->layoutOptions().zoom)) &&
+           !singlePageImage(singlePageRasterRequest(devicePixelRatioF()), false)
+                .image.isNull();
+}
+
+void PDFContinuousCanvas::requestSinglePageRender(qreal dpr) {
+    const auto target = singlePageRasterRequest(dpr);
+    if (target.key.pageIndex < 0 || target.targetPixelSize.isEmpty()) {
+        m_renderScheduler->requestPages({}, {});
+        return;
+    }
+    const QSet<int> visible{target.key.pageIndex};
+    m_imageCache->setRetainedPages(target.key.documentToken, visible);
+    const auto ready = singlePageImage(target, false);
+    if (!ready.image.isNull() || m_failedRenders.contains(target.key)) {
+        if (!ready.image.isNull()) {
+            m_activeSinglePageFrame = ready;
+        }
+        m_renderScheduler->requestPages({}, visible);
+    } else {
+        m_renderScheduler->requestPages({target}, visible);
+    }
+}
+
 void PDFContinuousCanvas::requestVisiblePageRenders(qreal dpr) {
     if (!m_renderingEnabled || m_suspended || !m_blueprint ||
         !m_renderScheduler || !m_imageCache || !std::isfinite(dpr) ||
         dpr <= 0) {
+        return;
+    }
+    if (isSinglePageLayout()) {
+        requestSinglePageRender(dpr);
         return;
     }
     const QRectF viewport = viewportRectInDocument();
@@ -491,8 +609,7 @@ void PDFContinuousCanvas::setAnnotationTool(AnnotationType tool) {
     m_annotationTool = tool;
     m_annotationMode = true;
     m_isSelectingText = false;
-    m_selectionStart.reset();
-    m_selectionEnd.reset();
+    m_selection.reset();
     update();
 }
 
@@ -525,14 +642,13 @@ void PDFContinuousCanvas::setAnnotationFont(const QString& family, int size) {
 }
 
 bool PDFContinuousCanvas::hasTextSelection() const {
-    if (!m_selectionStart || !m_selectionEnd ||
-        m_selectionStart->pageIndex != m_selectionEnd->pageIndex) {
-        return false;
-    }
-    return !selectedText().isEmpty();
+    return m_selection && !selectedText().isEmpty();
 }
 
 bool PDFContinuousCanvas::copySelectedText() {
+    if (isSinglePageLayout() && !isSinglePageFrameReady()) {
+        return false;
+    }
     const QString text = selectedText();
     if (text.isEmpty()) {
         return false;
@@ -565,7 +681,7 @@ QPair<int, int> PDFContinuousCanvas::visiblePageRange(
     int first = -1;
     int last = -1;
 
-    for (int i = 0; i < m_blueprint->pageCount(); ++i) {
+    for (int i : m_blueprint->laidOutPageIndices()) {
         const PDFPageGeometry* geometry = m_blueprint->pageGeometry(i);
         if (!geometry) {
             continue;
@@ -657,7 +773,12 @@ void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
     paintTimer.start();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     const QRectF documentViewport = viewportRectInDocument();
-    for (int i = range.first; i <= range.second; ++i) {
+    const bool singlePage = isSinglePageLayout();
+    const auto& pages = m_blueprint->laidOutPageIndices();
+    const auto first =
+        std::lower_bound(pages.cbegin(), pages.cend(), range.first);
+    for (auto it = first; it != pages.cend() && *it <= range.second; ++it) {
+        const int i = *it;
         const PDFPageGeometry* geometry = m_blueprint->pageGeometry(i);
         if (!geometry || !geometry->contentRect.intersects(documentViewport)) {
             continue;
@@ -675,7 +796,11 @@ void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
             const QSize target(
                 qCeil(viewportRect.width() * devicePixelRatioF()),
                 qCeil(viewportRect.height() * devicePixelRatioF()));
-            const auto cached = m_imageCache->findCompatible(key, target);
+            const auto cached =
+                singlePage
+                    ? singlePageImage(
+                          singlePageRasterRequest(devicePixelRatioF()), true)
+                    : m_imageCache->findCompatible(key, target);
             if (!cached.image.isNull()) {
                 previewPages += !cached.isSufficient(key, target);
                 const int rotation =
@@ -714,7 +839,7 @@ void PDFContinuousCanvas::paintEvent(QPaintEvent* event) {
         drawSearchHighlights(painter, i, *geometry);
         drawEvidenceHighlights(painter, i, *geometry);
         drawAnnotationOverlays(painter, i, *geometry);
-        drawTextSelection(painter, i, *geometry);
+        drawTextSelection(painter, i);
         painter.setPen(QPen(STYLE.borderColor(), 1.0));
         painter.drawRect(viewportRect);
     }
@@ -764,9 +889,10 @@ void PDFContinuousCanvas::mouseMoveEvent(QMouseEvent* event) {
 
     if (m_isSelectingText) {
         const auto hit = hitTestViewportPoint(event->position());
-        if (hit && hit->insidePage && m_selectionStart &&
-            hit->pageIndex == m_selectionStart->pageIndex) {
-            m_selectionEnd = hit;
+        if (hit && hit->insidePage && m_selection &&
+            hit->pageIndex == m_selection->pageIndex) {
+            m_selection->end = {m_coordinateMapper.pageToOriginalTopLeft(
+                hit->pageIndex, hit->pagePoint)};
             update();
         }
         QWidget::mouseMoveEvent(event);
@@ -826,16 +952,18 @@ void PDFContinuousCanvas::mousePressEvent(QMouseEvent* event) {
             emit linkClicked(hit->pageIndex, link);
             emitTypedLinkClicked(link);
         } else if (hit) {
-            if (hit->insidePage) {
+            if (hit->insidePage &&
+                (!isSinglePageLayout() || isSinglePageFrameReady())) {
                 m_isSelectingText = true;
-                m_selectionStart = hit;
-                m_selectionEnd = hit;
+                const pdf::coord::PagePointPt point{
+                    m_coordinateMapper.pageToOriginalTopLeft(hit->pageIndex,
+                                                             hit->pagePoint)};
+                m_selection = Selection{hit->pageIndex, point, point};
                 update();
             }
             emit pageClicked(hit->pageIndex, hit->pagePoint);
         } else {
-            m_selectionStart.reset();
-            m_selectionEnd.reset();
+            m_selection.reset();
             update();
         }
     }
@@ -870,9 +998,10 @@ void PDFContinuousCanvas::mouseReleaseEvent(QMouseEvent* event) {
 
     if (event->button() == Qt::LeftButton && m_isSelectingText) {
         const auto hit = hitTestViewportPoint(event->position());
-        if (hit && hit->insidePage && m_selectionStart &&
-            hit->pageIndex == m_selectionStart->pageIndex) {
-            m_selectionEnd = hit;
+        if (hit && hit->insidePage && m_selection &&
+            hit->pageIndex == m_selection->pageIndex) {
+            m_selection->end = {m_coordinateMapper.pageToOriginalTopLeft(
+                hit->pageIndex, hit->pagePoint)};
         }
         m_isSelectingText = false;
         update();
@@ -960,16 +1089,13 @@ void PDFContinuousCanvas::loadPageText(int pageIndex) const {
 }
 
 QString PDFContinuousCanvas::selectedText() const {
-    if (!m_selectionStart || !m_selectionEnd ||
-        m_selectionStart->pageIndex != m_selectionEnd->pageIndex) {
+    if (!m_selection) {
         return QString();
     }
 
-    const int pageIndex = m_selectionStart->pageIndex;
-    const QRectF selection = m_coordinateMapper.pageRectToOriginalTopLeft(
-        pageIndex,
-        QRectF(m_selectionStart->pagePoint, m_selectionEnd->pagePoint)
-            .normalized());
+    const int pageIndex = m_selection->pageIndex;
+    const QRectF selection =
+        QRectF(m_selection->start.value, m_selection->end.value).normalized();
     if (selection.isEmpty()) {
         return QString();
     }
@@ -1062,13 +1188,14 @@ void PDFContinuousCanvas::drawSearchHighlights(
     }
 
     painter.save();
-    for (SearchResult result : it.value()) {
+    for (const SearchResult& result : it.value()) {
         if (!result.isValidForHighlight()) {
             continue;
         }
 
-        const QRectF highlightRect = m_coordinateMapper.pdfRectToViewport(
-            pageIndex, result.boundingRect);
+        const QRectF highlightRect =
+            m_coordinateMapper.originalTopLeftRectToViewport(
+                pageIndex, result.boundingRect);
         if (highlightRect.isEmpty()) {
             continue;
         }
@@ -1093,10 +1220,9 @@ void PDFContinuousCanvas::drawEvidenceHighlights(
             continue;
         }
         for (const QRectF& rect : request.originalTopLeftRects) {
-            const QRectF pageRect =
-                m_coordinateMapper.originalTopLeftRectToPage(pageIndex, rect);
             const QRectF viewportRect =
-                m_coordinateMapper.pageRectToViewport(pageIndex, pageRect);
+                m_coordinateMapper.originalTopLeftRectToViewport(pageIndex,
+                                                                 rect);
             if (viewportRect.isEmpty()) {
                 continue;
             }
@@ -1108,13 +1234,6 @@ void PDFContinuousCanvas::drawEvidenceHighlights(
         }
     }
     painter.restore();
-}
-
-QRectF PDFContinuousCanvas::pageRectToViewportRect(
-    const QRectF& pageRect, const PDFPageGeometry& geometry) const {
-    return QRectF(
-        documentToViewport(geometry.contentRect.topLeft() + pageRect.topLeft()),
-        pageRect.size());
 }
 
 QRectF PDFContinuousCanvas::annotationRectToViewportRect(
@@ -1132,6 +1251,10 @@ void PDFContinuousCanvas::drawAnnotationOverlays(
     }
 
     painter.save();
+    const auto projectPoint = [this, pageIndex](const QPointF& point) {
+        return m_coordinateMapper.normalizedOriginalPointToViewport(pageIndex,
+                                                                    point);
+    };
     for (const PDFAnnotation& annotation : it.value()) {
         if (!annotation.isVisible || annotation.boundingRect.isEmpty()) {
             continue;
@@ -1166,23 +1289,14 @@ void PDFContinuousCanvas::drawAnnotationOverlays(
                 break;
             case AnnotationType::Line:
             case AnnotationType::Arrow:
-                painter.drawLine(
-                    annotationRectToViewportRect(
-                        QRectF(annotation.startPoint, QSizeF(0.0, 0.0)),
-                        geometry)
-                        .center(),
-                    annotationRectToViewportRect(
-                        QRectF(annotation.endPoint, QSizeF(0.0, 0.0)), geometry)
-                        .center());
+                painter.drawLine(projectPoint(annotation.startPoint),
+                                 projectPoint(annotation.endPoint));
                 break;
             case AnnotationType::Ink: {
                 QPainterPath path;
                 for (int i = 0; i < annotation.inkPath.size(); ++i) {
                     const QPointF point =
-                        annotationRectToViewportRect(
-                            QRectF(annotation.inkPath.at(i), QSizeF(0.0, 0.0)),
-                            geometry)
-                            .center();
+                        projectPoint(annotation.inkPath.at(i));
                     if (i == 0) {
                         path.moveTo(point);
                     } else {
@@ -1208,23 +1322,19 @@ void PDFContinuousCanvas::drawAnnotationOverlays(
     painter.restore();
 }
 
-void PDFContinuousCanvas::drawTextSelection(QPainter& painter, int pageIndex,
-                                            const PDFPageGeometry& geometry) {
-    if (!m_selectionStart || !m_selectionEnd ||
-        m_selectionStart->pageIndex != pageIndex ||
-        m_selectionEnd->pageIndex != pageIndex) {
+void PDFContinuousCanvas::drawTextSelection(QPainter& painter, int pageIndex) {
+    if (!m_selection || m_selection->pageIndex != pageIndex) {
         return;
     }
-
-    const QRectF selectionRect =
-        QRectF(m_selectionStart->pagePoint, m_selectionEnd->pagePoint)
-            .normalized();
-    if (selectionRect.width() < 1.0 && selectionRect.height() < 1.0) {
-        return;
-    }
-
     const QRectF pageSelection =
-        m_coordinateMapper.pageRectToOriginalTopLeft(pageIndex, selectionRect);
+        QRectF(m_selection->start.value, m_selection->end.value).normalized();
+    const QRectF viewportSelection =
+        m_coordinateMapper.originalTopLeftRectToViewport(pageIndex,
+                                                         pageSelection);
+    if (viewportSelection.width() < 1.0 && viewportSelection.height() < 1.0) {
+        return;
+    }
+
     loadPageText(pageIndex);
     const auto it = m_pageText.find(pageIndex);
     painter.save();
@@ -1234,17 +1344,14 @@ void PDFContinuousCanvas::drawTextSelection(QPainter& painter, int pageIndex,
             if (!textBox || !textBox->boundingBox().intersects(pageSelection)) {
                 continue;
             }
-            painter.fillRect(
-                m_coordinateMapper.pageRectToViewport(
-                    pageIndex, m_coordinateMapper.originalTopLeftRectToPage(
-                                   pageIndex, textBox->boundingBox())),
-                QColor(64, 128, 255, 115));
+            painter.fillRect(m_coordinateMapper.originalTopLeftRectToViewport(
+                                 pageIndex, textBox->boundingBox()),
+                             QColor(64, 128, 255, 115));
             drewText = true;
         }
     }
     if (!drewText) {
-        painter.fillRect(pageRectToViewportRect(selectionRect, geometry),
-                         QColor(64, 128, 255, 90));
+        painter.fillRect(viewportSelection, QColor(64, 128, 255, 90));
     }
     painter.restore();
 }

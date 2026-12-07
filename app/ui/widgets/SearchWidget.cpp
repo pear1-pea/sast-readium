@@ -164,6 +164,7 @@ void SearchWidget::focusSearchInput() {
 }
 
 void SearchWidget::clearSearch() {
+    m_searchTimer->stop();
     m_searchInput->clear();
     m_searchModel->clearResults();
     updateNavigationButtons();
@@ -195,9 +196,10 @@ void SearchWidget::performSearch() {
         return;
     }
 
+    m_searchTimer->stop();
     SearchOptions options = getSearchOptions();
-    m_searchModel->startSearch(m_document, query, options);
     emit searchRequested(query, options);
+    m_searchModel->startSearch(m_document, query, options);
 }
 
 void SearchWidget::performRealTimeSearch() {
@@ -220,7 +222,7 @@ void SearchWidget::nextResult() {
         updateNavigationButtons();
 
         // Navigate to result with highlighting
-        emit navigateToResult(result.pageNumber, result.boundingRect);
+        emit navigateToResult(result.pageNumber);
         emit resultSelected(result);
 
         // Update status with current position
@@ -240,7 +242,7 @@ void SearchWidget::previousResult() {
         updateNavigationButtons();
 
         // Navigate to result with highlighting
-        emit navigateToResult(result.pageNumber, result.boundingRect);
+        emit navigateToResult(result.pageNumber);
         emit resultSelected(result);
 
         // Update status with current position
@@ -255,7 +257,7 @@ void SearchWidget::onResultClicked(const QModelIndex& index) {
     if (index.isValid()) {
         SearchResult result = m_searchModel->getResult(index.row());
         m_searchModel->setCurrentResultIndex(index.row());
-        emit navigateToResult(result.pageNumber, result.boundingRect);
+        emit navigateToResult(result.pageNumber);
         emit resultSelected(result);
     }
 }
@@ -289,7 +291,7 @@ void SearchWidget::onSearchFinished(int resultCount) {
         // Auto-navigate to first result
         if (m_searchModel->getCurrentResultIndex() >= 0) {
             SearchResult result = m_searchModel->getResult(0);
-            emit navigateToResult(result.pageNumber, result.boundingRect);
+            emit navigateToResult(result.pageNumber);
             emit resultSelected(result);
         }
     } else {
@@ -385,7 +387,7 @@ void SearchWidget::navigateToCurrentResult() {
     if (currentIndex >= 0 &&
         currentIndex < m_searchModel->getResults().size()) {
         SearchResult result = m_searchModel->getResult(currentIndex);
-        emit navigateToResult(result.pageNumber, result.boundingRect);
+        emit navigateToResult(result.pageNumber);
         emit resultSelected(result);
     }
 }

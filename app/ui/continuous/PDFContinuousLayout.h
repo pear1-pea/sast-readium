@@ -11,6 +11,8 @@ public:
     void clear();
     bool isEmpty() const;
     int pageCount() const;
+    // Global document IDs with geometry, in document order.
+    const QVector<int>& laidOutPageIndices() const;
 
     void rebuild(const QVector<QSizeF>& originalPageSizes,
                  const PDFContinuousLayoutOptions& options);
@@ -47,8 +49,6 @@ public:
                               qreal viewportHeight) const;
 
 private:
-    static int normalizeRotation(int rotation);
-    static QSizeF rotatedSize(const QSizeF& size, int rotation);
     int nearestPageByY(qreal documentY) const;
 
     // Group page indices into rows according to the active layout type.
@@ -57,6 +57,8 @@ private:
                                     qreal availableWidth) const;
 
     QVector<PDFPageGeometry> m_pages;
+    QVector<int> m_laidOutPageIndices;
+    int m_documentPageCount = 0;
     PDFContinuousLayoutOptions m_options;
     QSizeF m_documentSize;
 };
